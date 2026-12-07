@@ -49,7 +49,7 @@ echo.
   %ICON_OPT% ^
   /out:双机直播助手.exe ^
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll ^
-  src\ProgramGui.cs
+  src\*.cs
 
 if errorlevel 1 (
     echo.

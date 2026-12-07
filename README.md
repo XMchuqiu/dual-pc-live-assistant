@@ -102,7 +102,8 @@ bin\ffmpeg.exe        中继核心
 player\vlc\           内置播放器
 rec\                  录像输出（10 GB 自动限量）
 logs\relay.log        运行日志
-src\ProgramGui.cs     源码（单文件 WinForms）
+src\ProgramGui.cs     源码：MainForm（界面 / 托盘 / 监看 / 退出清理）
+src\Core.cs           源码：Program / P / Theme / Obs / RelayEngine / 各对话框
 src\app.manifest      高 DPI 声明，编译必带
 src\app.ico           程序图标，编译时嵌入
 ```
@@ -118,10 +119,11 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
   /win32icon:src\app.ico ^
   /out:双机直播助手.exe ^
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll ^
-  src\ProgramGui.cs
+  src\*.cs
 ```
 
 > 编译前必须先关掉正在运行的 exe，否则文件被占用会报错。
+> 也可以直接双击仓库里的 `build.bat`，它会帮你完成上面这些。
 
 ## 关键设计说明（踩过的坑）
 
@@ -146,6 +148,9 @@ A 端断开后 ffmpeg 会退出，程序 3 秒后自动重启并重新监听 193
 **6. A 机 OBS 用主机名而不是 IP。**
 `rtmp://<主机名>:1935/live` —— DHCP 换了 IP 也不用改配置。
 
+**7. 源码为何拆成两个文件。**
+单文件写到了 2135 行，读起来累。按职责拆成 `Core.cs`（与界面无关的核心逻辑）和 `ProgramGui.cs`（`MainForm`），两者是独立类，不需要 `partial`，用 `src\*.cs` 一起编译即可。
+
 ## 已知限制
 
 - 局域网其它设备无法直接监看（原因见上，是性能取舍）
@@ -154,6 +159,7 @@ A 端断开后 ffmpeg 会退出，程序 3 秒后自动重启并重新监听 193
 - 录像为 FLV 封装，尾部在异常断电时可能损坏几秒
 - 界面为固定尺寸，不支持自由缩放
 - 仓库不含 `bin\ffmpeg.exe`、`player\vlc\` 与 `src\app.ico`（体积原因），需自行补齐
+- 仓库不含编译好的 exe，拉到源码后用 build.bat 一键生成
 
 ## License
 
