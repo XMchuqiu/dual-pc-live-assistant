@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using System.Windows.Automation;
 using Microsoft.Win32;
 
 namespace DoubaoLive
@@ -31,7 +32,7 @@ namespace DoubaoLive
 
         // 第二次双击 exe 时用这条消息把已经跑着的那个窗口叫回来（它可能正缩在托盘里）
         internal static uint ShowMsg = 0;
-        internal const string WinTitle = "双机直播助手 · 方案甲";
+        internal const string WinTitle = "双机直播助手";
 
         [STAThread]
         static void Main()
@@ -275,6 +276,25 @@ namespace DoubaoLive
         // 本机监看走 127.0.0.1 单播回环：零丢包，VLC 能稳定建音轨，画面和声音都正常
         // 9000 是局域网广播，本机用它容易被无线丢包打掉音轨（画面有、声音没有）
         public const string LocalUrl = "udp://@:12345";
+        // OBS 媒体源专用这一口：VLC 独占 12345，本机再让 OBS 读 12345 会抢不到包；
+        // 回头读 rtmp://自机:1935 更糟——1935 是 ffmpeg -listen 1 的单次接受端，
+        // 本机 OBS 一插进去就把 A 机的推流挡在门外（表现为虚拟摄像头黑屏）
+        // 必须写 0.0.0.0，不能写 @：本机的是 IPv4 单播回环，@ 在这套 ffmpeg 构建里会绑到
+        // IPv6 通配口（netstat 显示 :::12346），一个 IPv4 包都收不到，表现就是虚拟摄像头全黑
+        public const string VirtualCamUrl = "udp://0.0.0.0:12346";
+
+        // 是否启用虚拟摄像头：1=启用（中继多发一路 12346，OBS 读这一路并输出虚拟摄像机）
+        // 0=不启用（直播伴侣改用「窗口采集」抓 VLC 窗口）。默认启用。
+        public static bool VirtualCamEnabled
+        {
+            get
+            {
+                string v = IniRead("VirtualCam");
+                if (v.Length == 0) return true;
+                return v == "1";
+            }
+            set { IniWrite("VirtualCam", value ? "1" : "0"); }
+        }
 
         public static string HostName { get { return Environment.MachineName; } }
         public static string ServerUrl { get { return "rtmp://" + HostName + ":1935/live"; } }
@@ -453,6 +473,70 @@ namespace DoubaoLive
         static DateTime _procAt = DateTime.MinValue;
         static bool _procVal;
 
+        // 上次 OBS 没正常退出时，它启动会先弹「检测到 OBS Studio 崩溃，是否以安全模式运行」，
+        // 卡这个框期间场景不加载、虚拟摄像头只出 OBS 占位图。这里替用户点「以正常模式运行」。
+        delegate bool EnumProc(IntPtr h, IntPtr l);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int GetWindowText(IntPtr h, StringBuilder s, int max);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool EnumWindows(EnumProc cb, IntPtr l);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr l);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+
+        static DateTime _healAt = DateTime.MinValue;
+        // 界面每秒刷一次状态，顺手每 2 秒看一次有没有卡在崩溃提示框上，有就点掉
+        public static void AutoHeal()
+        {
+            if ((DateTime.Now - _healAt).TotalSeconds < 2) return;
+            _healAt = DateTime.Now;
+            DismissCrashDialog();
+        }
+
+        public static bool DismissCrashDialog()
+        {
+            bool clicked = false;
+            try
+            {
+                // OBS 是 Qt 界面，按钮不是原生 HWND，BM_CLICK 点不动；只能走 UI Automation
+                AutomationElement root = AutomationElement.RootElement;
+                if (root == null) return false;
+                AutomationElementCollection wins = root.FindAll(TreeScope.Children,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window));
+                foreach (AutomationElement w in wins)
+                {
+                    string title = "";
+                    try { title = w.Current.Name; } catch { continue; }
+                    if (title.IndexOf("崩溃", StringComparison.Ordinal) < 0
+                        && title.IndexOf("Crashed", StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                    AutomationElementCollection btns = w.FindAll(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                    foreach (AutomationElement b in btns)
+                    {
+                        string name = "";
+                        try { name = b.Current.Name; } catch { continue; }
+                        if (name.IndexOf("正常模式", StringComparison.Ordinal) < 0) continue;
+                        try
+                        {
+                            object pat;
+                            if (b.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                            {
+                                ((InvokePattern)pat).Invoke();
+                                clicked = true;
+                                break;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (clicked) break;
+                }
+            }
+            catch { }
+            return clicked;
+        }
+
         public static bool Running()
         {
             if ((DateTime.Now - _procAt).TotalMilliseconds < 1200) return _procVal;
@@ -494,6 +578,77 @@ namespace DoubaoLive
                 return _vcVal;
             }
             catch { return _vcVal; }
+        }
+
+        // 当前 OBS 场景集合的文件路径（读 user.ini 的 SceneCollectionFile，换过名字也能找对）
+        public static string SceneFilePath()
+        {
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "obs-studio");
+                string name = "";
+                string ini = Path.Combine(dir, "user.ini");
+                if (File.Exists(ini))
+                    foreach (string raw in File.ReadAllLines(ini, Encoding.UTF8))
+                    {
+                        string line = raw.Trim();
+                        int i = line.IndexOf('=');
+                        if (i > 0 && line.Substring(0, i).Trim().Equals(
+                                "SceneCollectionFile", StringComparison.OrdinalIgnoreCase))
+                            name = line.Substring(i + 1).Trim();
+                    }
+                if (name.Length == 0) name = "双机直播B.json";
+                string p = Path.Combine(dir, @"basic\scenes\", name);
+                return File.Exists(p) ? p : "";
+            }
+            catch { return ""; }
+        }
+
+        // 把场景里的媒体源「中继画面」改成本机的 12346 这一路，并打开激活即重连。
+        // 必须在 OBS 关闭时改，OBS 退出时会把内存里的场景重新写盘，覆盖掉手改的内容。
+        public static bool PointSceneToVirtualCam(out string error)
+        {
+            error = "";
+            string p = SceneFilePath();
+            if (p.Length == 0) { error = "找不到 OBS 场景文件（%APPDATA%\\obs-studio\\basic\\scenes）"; return false; }
+            try
+            {
+                string text = File.ReadAllText(p, Encoding.UTF8);
+                string bak = p + ".bak";
+                if (!File.Exists(bak)) File.Copy(p, bak, false);
+
+                bool changed = false;
+                string[] olds =
+                {
+                    "\"input\": \"rtmp://" + P.HostName + ":1935/live\"",
+                    "\"input\": \"udp://@:12345\"",
+                    "\"input\": \"udp://127.0.0.1:12345\"",
+                    "\"input\": \"udp://@:12346\"",
+                    "\"input\": \"udp://127.0.0.1:12346\""
+                };
+                foreach (string old in olds)
+                {
+                    if (text.IndexOf(old, StringComparison.Ordinal) >= 0)
+                    {
+                        text = text.Replace(old, "\"input\": \"" + P.VirtualCamUrl + "\"");
+                        changed = true;
+                    }
+                }
+                if (text.IndexOf("\"input\": \"" + P.VirtualCamUrl + "\"", StringComparison.Ordinal) < 0)
+                {
+                    error = "场景里没有找到可改的媒体源（「中继画面」可能被删了或改了名）";
+                    return false;
+                }
+                if (text.IndexOf("\"restart_on_activate\": false", StringComparison.Ordinal) >= 0)
+                {
+                    text = text.Replace("\"restart_on_activate\": false", "\"restart_on_activate\": true");
+                    changed = true;
+                }
+                if (changed) File.WriteAllText(p, text, new UTF8Encoding(false));
+                return true;
+            }
+            catch (Exception ex) { error = ex.Message; return false; }
         }
     }
 
@@ -625,9 +780,11 @@ namespace DoubaoLive
                 a.Append("-c copy -f flv \"" + Path.Combine(P.RecDir, "relay_" + stamp + ".flv") + "\" ");
             else
                 a.Append("-c copy -f flv -flvflags no_duration_filesize \"" + url + "\" ");
-            // 只保留本机回环这一路。实测：再挂 12346 或往局域网发广播/多播，会让
-            // 本机网卡侧 UDP 发送阻塞，反压 RTMP 接收，A 端被迫丢帧（帧率掉到 12、码率掉到 1.9M）
+            // 本机回环只发 12345（VLC 监看）。虚拟摄像头启用时再加一路 12346 给 OBS 媒体源，
+            // 两路都在本机回环上，不往外发广播/多播——向外发才会反压 RTMP 接收、逼 A 端丢帧。
             a.Append("-c copy -f mpegts \"udp://127.0.0.1:12345?pkt_size=1316\"");
+            if (P.VirtualCamEnabled)
+                a.Append(" -c copy -f mpegts \"udp://127.0.0.1:12346?pkt_size=1316\"");
 
             ProcessStartInfo si = new ProcessStartInfo(P.Ffmpeg, a.ToString());
             si.UseShellExecute = false;

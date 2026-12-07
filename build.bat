@@ -50,6 +50,8 @@ echo.
   /out:双机直播助手.exe ^
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll ^
   /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
+    /r:%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF\UIAutomationClient.dll ^
+    /r:%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF\UIAutomationTypes.dll ^
   src\*.cs
 
 if errorlevel 1 (

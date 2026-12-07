@@ -34,6 +34,8 @@ namespace DoubaoLive
         Button[] _rowBtn = new Button[5];
         Button[] _small = new Button[7];
         Button _btnSender;   // 顶栏入口：推流端设置（改本机 OBS 的推流参数）
+        CheckBox _chkVcam;   // 第 2 步里的开关：是否启用虚拟摄像头画面
+        bool _obsPending;    // 已点「启动 OBS」但 A 还没推流，等画面到了自动拉起
         Process _monitorProc;
         string _monitorPath;
 
@@ -119,7 +121,7 @@ namespace DoubaoLive
             _top.Controls.Add(_lblTitle);
 
             _lblSub = new Label();
-            _lblSub.Text = "方案甲 · 一台机器编码推流，一台零转码转发";
+            _lblSub.Text = "一台机器编码推流，一台零转码转发";
             _lblSub.Font = new Font("Microsoft YaHei UI", 8.5F);
             _lblSub.BackColor = Color.Transparent;
             _lblSub.SetBounds(S(20), S(40), S(560), S(18));
@@ -328,6 +330,21 @@ namespace DoubaoLive
                 row.Controls.Add(b);
                 _rowBtn[i] = b;
 
+                if (i == 1)
+                {
+                    CheckBox cb = new CheckBox();
+                    cb.Text = "启用虚拟摄像头";
+                    cb.Checked = P.VirtualCamEnabled;
+                    cb.Font = new Font("Microsoft YaHei UI", 8.5F);
+                    cb.BackColor = Color.Transparent;
+                    cb.ForeColor = _th.Text;
+                    cb.Cursor = Cursors.Hand;
+                    cb.Tag = "vcam";
+                    cb.CheckedChanged += delegate { OnVcamToggle(cb.Checked); };
+                    row.Controls.Add(cb);
+                    _chkVcam = cb;
+                }
+
                 Label sep = new Label();
                 sep.Tag = "sep";
                 sep.BackColor = _th.Border;
@@ -356,11 +373,14 @@ namespace DoubaoLive
                     string tag = c.Tag == null ? "" : c.Tag.ToString();
                     if (tag == "idx") c.SetBounds(S(4), S(8), S(28), S(28));
                     else if (tag == "sep") c.SetBounds(S(42), rowH - S(2), Math.Max(S(80), rowW - S(58)), 1);
+                    else if (tag == "vcam") c.SetBounds(Math.Max(S(60), rowW - S(126)), S(58),
+                        S(114), Math.Min(S(22), Math.Max(S(16), rowH - S(62))));
                 }
 
                 _rowTitle[i].SetBounds(S(42), S(4), Math.Max(S(80), rowW - S(310)), S(24));
                 _rowBadge[i].SetBounds(Math.Max(S(120), rowW - S(264)), S(7), S(126), S(20));
-                _rowDesc[i].SetBounds(S(42), S(27), Math.Max(S(120), rowW - S(172)), rowH - S(30));
+                int descW = rowW - (i == 1 ? S(250) : S(172));
+                _rowDesc[i].SetBounds(S(42), S(27), Math.Max(S(120), descW), rowH - S(30));
                 _rowBtn[i].SetBounds(Math.Max(S(60), rowW - S(126)), S(20), S(108), S(34));
             }
         }
@@ -542,22 +562,56 @@ namespace DoubaoLive
         {
             if (Obs.Running())
             {
-                if (Obs.VirtualCamOn()) Hint("OBS 已在运行，虚拟摄像头已开启", "ok");
+                if (!P.VirtualCamEnabled)
+                    Hint("OBS 已在运行（当前不启用虚拟摄像头）。要改回启用，先关掉 OBS 再点本按钮", "warn");
+                else if (Obs.VirtualCamOn()) Hint("OBS 已在运行，虚拟摄像头已开启", "ok");
                 else Hint("OBS 已在运行，但虚拟摄像头没开：到 OBS 窗口里点「启动虚拟摄像机」", "warn");
                 return;
             }
             if (!File.Exists(P.ObsExe)) { Hint("找不到 OBS：路径没设置或文件不在了，先点「程序路径」指过去", "bad"); EditToolPaths(); if (!File.Exists(P.ObsExe)) return; }
+
+            bool vcam = P.VirtualCamEnabled;
+            // 媒体源是 UDP 监听：没数据时打开会探测超时后自己停掉，之后哪怕来了流也不会恢复。
+            // 所以 A 还没推流时先不拉起 OBS，等画面到了自动启动；想强行现在就开，再点一次本按钮。
+            if (vcam && _relay.Running && !_relay.Streaming && !_obsPending)
+            {
+                _obsPending = true;
+                Hint("A 还没推流，等画面进来后自动启动 OBS（想现在强行启动就再点一次本按钮）", "warn");
+                return;
+            }
+            LaunchObs(vcam);
+        }
+
+        void LaunchObs(bool vcam)
+        {
+            _obsPending = false;
+            if (vcam)
+            {
+                string sceneErr;
+                if (!Obs.PointSceneToVirtualCam(out sceneErr))
+                    Hint("OBS 媒体源没能改到本机 12346（" + sceneErr + "），虚拟摄像头可能还是黑屏", "warn");
+            }
             try
             {
-                ProcessStartInfo si = new ProcessStartInfo(P.ObsExe, "--startvirtualcam --minimize-to-tray");
+                // --disable-shutdown-check 必带：上次被强杀过，OBS 下次启动会弹「异常退出」提示框
+                // 卡在那儿不加载场景，虚拟摄像头就只出 OBS 占位图，看起来像"无画面"
+                ProcessStartInfo si = new ProcessStartInfo(P.ObsExe,
+                    (vcam ? "--startvirtualcam " : "") + "--minimize-to-tray --disable-shutdown-check");
                 si.WorkingDirectory = P.ObsDir;
                 si.UseShellExecute = false;
                 Process.Start(si);
-                Hint("OBS 正在启动（最小化到托盘，自动开虚拟摄像头）", "ok");
+                Hint(vcam
+                    ? "OBS 正在启动（读本机 12346 这一路，自动开虚拟摄像头并最小化到托盘）"
+                    : "OBS 正在启动（未开虚拟摄像头；直播伴侣请用「窗口采集」抓 VLC 窗口）", "ok");
                 System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-                t.Interval = 7000;
+                int ticks = 0;
+                t.Interval = 1000;
                 t.Tick += delegate
                 {
+                    ticks++;
+                    // OBS 启动时可能先弹「检测到 OBS Studio 崩溃」的框，程序替用户点「以正常模式运行」
+                    if (Obs.DismissCrashDialog()) Hint("已自动跳过 OBS 的「未正确关闭」提示，按正常模式启动", "warn");
+                    if (ticks < 15) return;
                     t.Stop();
                     t.Dispose();
                     if (!Obs.Running())
@@ -567,6 +621,33 @@ namespace DoubaoLive
                 t.Start();
             }
             catch (Exception ex) { Hint("启动 OBS 失败：" + ex.Message, "bad"); }
+        }
+
+        // 勾/取消第 2 步的虚拟摄像头开关。开关本身只写配置，真正生效要重启中继和 OBS：
+        // 中继的 12346 输出是启动参数决定的，OBS 的媒体源是启动时读场景文件决定的。
+        void OnVcamToggle(bool on)
+        {
+            P.VirtualCamEnabled = on;
+            if (on)
+            {
+                if (!Obs.Running())
+                {
+                    string sceneErr;
+                    if (!Obs.PointSceneToVirtualCam(out sceneErr))
+                        Hint("OBS 场景文件改写失败：" + sceneErr, "warn");
+                    else Hint("已启用虚拟摄像头。点「启动中继」再点「启动 OBS」即可出画面", "ok");
+                }
+                else Hint("已启用虚拟摄像头。先关闭 OBS，再点「启动中继」「启动 OBS」让它读 12346 这一路", "warn");
+                if (_relay.Running)
+                    Hint("中继还在用旧参数跑（没发 12346）：点一次「启动中继」停掉再启动才生效", "warn");
+            }
+            else
+            {
+                Hint("已关闭虚拟摄像头。直播伴侣改用「窗口采集」抓 VLC 窗口；中继重启后就不再发 12346", "ok");
+                if (_relay.Running)
+                    Hint("中继还在发 12346，重启中继后停止；这不影响 VLC 监看和伴侣开播", "sub");
+            }
+            RefreshState();
         }
 
         void OpenMate()
@@ -707,7 +788,10 @@ namespace DoubaoLive
             bool relayRun = _relay.Running;
             bool streaming = _relay.Streaming;
             bool obsRun = Obs.Running();
+            if (obsRun) Obs.AutoHeal();   // OBS 卡在「未正确关闭」提示框时替用户点掉
             bool vcam = obsRun && Obs.VirtualCamOn();
+            // 之前点过「启动 OBS」但当时没流，现在流到了就把它拉起来
+            if (_obsPending && !obsRun && streaming) LaunchObs(P.VirtualCamEnabled);
             long rec = P.RecBytes();
 
             _vHost.Text = P.HostName + " · " + P.LocalIp();
@@ -720,10 +804,12 @@ namespace DoubaoLive
             _vA.Text = streaming ? "已连接，正在收流" : (relayRun ? "等待 A 开始推流" : "—");
             _vA.ForeColor = streaming ? _th.Ok : (relayRun ? _th.Warn : _th.Sub);
 
-            _vObs.Text = obsRun
-                ? (vcam ? "运行中 · 虚拟摄像头已开启" : "运行中 · 虚拟摄像头未开启")
-                : (P.ObsExe.Length == 0 ? "未设置路径（点「程序路径」）" : "未启动");
-            _vObs.ForeColor = obsRun ? (vcam ? _th.Ok : _th.Warn) : _th.Sub;
+            _vObs.Text = !P.VirtualCamEnabled
+                ? "已关闭虚拟摄像头"
+                : (obsRun
+                    ? (vcam ? "运行中 · 虚拟摄像头已开启" : "运行中 · 虚拟摄像头未开启")
+                    : (P.ObsExe.Length == 0 ? "未设置路径（点「程序路径」）" : "未启动"));
+            _vObs.ForeColor = !P.VirtualCamEnabled ? _th.Sub : (obsRun ? (vcam ? _th.Ok : _th.Warn) : _th.Sub);
 
             _vDisk.Text = (rec / 1073741824.0).ToString("0.00") + " GB / 10 GB（自动清理最旧）";
             _vDisk.ForeColor = rec > P.CapBytes * 0.92 ? _th.Warn : _th.Text;
@@ -734,18 +820,28 @@ namespace DoubaoLive
 
             SetRow(0, relayRun ? (streaming ? "运行中" : "已启动") : "未开始",
                 relayRun ? _th.Ok : _th.Sub, relayRun ? "停止中继" : "启动中继",
-                "监听 1935，输出两路：本地录像 + 本机 VLC 监看");
+                P.VirtualCamEnabled
+                    ? "监听 1935，输出三路：本地录像 + VLC 监看 12345 + OBS 用 12346"
+                    : "监听 1935，输出两路：本地录像 + 本机 VLC 监看");
 
-            SetRow(1, obsRun ? (vcam ? "已就绪" : "待开虚拟摄像头") : "未开始",
-                obsRun ? (vcam ? _th.Ok : _th.Warn) : _th.Sub, obsRun ? "检查状态" : "启动 OBS",
-                "OBS 最小化到托盘，虚拟摄像头供给直播伴侣当「摄像头」素材");
+            bool vcamOn = P.VirtualCamEnabled;
+            SetRow(1,
+                vcamOn ? (obsRun ? (vcam ? "已就绪" : "待开虚拟摄像头") : "未开始")
+                       : (obsRun ? "已启动（未开虚拟摄像头）" : "未开始"),
+                vcamOn ? (obsRun ? (vcam ? _th.Ok : _th.Warn) : _th.Sub) : _th.Sub,
+                obsRun ? "检查状态" : "启动 OBS",
+                vcamOn
+                    ? "OBS 读本机 12346，虚拟摄像头供给直播伴侣当「摄像头」素材"
+                    : "虚拟摄像头已关闭：伴侣改用「窗口采集」抓 VLC 窗口");
 
             SetRow(2, "已生成", _th.Sub, "复制地址",
                 "服务器 " + P.ServerUrl + " ｜ 密钥 " + P.StreamKey + "（用主机名，重启换 IP 也不用改）");
 
             SetRow(3, streaming ? "可以开播" : "等待上游画面",
                 streaming ? _th.Warn : _th.Sub, "打开伴侣",
-                "素材：摄像头 = OBS Virtual Camera，音频 = 扬声器，然后点开播");
+                vcamOn
+                    ? "素材：摄像头 = OBS Virtual Camera，音频 = 扬声器，然后点开播"
+                    : "素材：视频 = 窗口采集（选 VLC 窗口），音频 = 扬声器，然后点开播");
 
             SetRow(4, relayRun ? "进行中" : "已停止", _th.Sub, "结束并停止",
                 "顺序：伴侣结束直播 → 这里停止中继 → 关闭 OBS");
@@ -754,6 +850,7 @@ namespace DoubaoLive
             Color oc;
             if (!relayRun) { overall = "未就绪"; oc = _th.Sub; }
             else if (!streaming) { overall = "等待 A 推流"; oc = _th.Warn; }
+            else if (!P.VirtualCamEnabled) { overall = "就绪（窗口采集模式）"; oc = _th.Ok; }
             else if (!obsRun) { overall = "缺少 OBS"; oc = _th.Warn; }
             else if (!vcam) { overall = "虚拟摄像头未开"; oc = _th.Warn; }
             else { overall = "就绪，可以开播"; oc = _th.Ok; }
@@ -800,6 +897,7 @@ namespace DoubaoLive
             _log.BackColor = _th.LogBg;
             _lblHint.ForeColor = HintColor();
             _lblOverall.ForeColor = _th.Sub;
+            if (_chkVcam != null) { _chkVcam.ForeColor = _th.Text; _chkVcam.BackColor = Color.Transparent; }
 
             StyleTree(_top);
             StyleTree(_content);
@@ -953,7 +1051,9 @@ namespace DoubaoLive
                 if (obs.Length > 0)
                 {
                     foreach (Process p in obs) { try { p.CloseMainWindow(); } catch { } }
-                    for (int i = 0; i < 24; i++)
+                    // 等够 10 秒再强杀：OBS 开着虚拟摄像头时收尾慢，提前杀掉会留下
+                    // 「未正确关闭」标记，下次启动被提示框卡住，虚拟摄像头只出占位图
+                    for (int i = 0; i < 66; i++)
                     {
                         if (Process.GetProcessesByName("obs64").Length == 0) break;
                         Thread.Sleep(150);
