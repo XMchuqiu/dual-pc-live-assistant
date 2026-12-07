@@ -17,17 +17,17 @@
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| `DualPcLiveAssistant.exe` | 179 KB | 单文件主程序，**下这个就够**（当前版本 v1.2.1，含虚拟摄像头开关与黑屏修复） |
-| `DualPcLiveAssistant-v1.2.1.zip` | 139 KB | exe + 说明书 + LICENSE |
-| `UserManual-zh.txt` | 16 KB | 只有中文说明 |
+| `DualPcLiveAssistant.exe` | 180 KB | 单文件主程序，**下这个就够**（当前版本 v1.2.2，含虚拟摄像头开关即时切换） |
+| `DualPcLiveAssistant-v1.2.2.zip` | 139 KB | exe + 说明书 + LICENSE |
+| `UserManual-zh.txt` | 17 KB | 只有中文说明 |
 
 > 附件名用英文，是因为 GitHub 会剥掉附件名里的非 ASCII 字符，中文名传上去会变成 `default.exe`。
 
 **如果点下载没反应、或一直转圈**：GitHub 的文件下载走 `github.com` 与 `objects.githubusercontent.com` 两个域名，国内部分网络连不上。改用 API 通道，内容完全一样：
 
-- 主程序 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847095926`
-- 完整包 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847095984`
-- 说明书 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847096029`
+- 主程序 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847133363`
+- 完整包 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847133425`
+- 说明书 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847133477`
 
 浏览器直接打开这三个地址就会开始下载。已验证取到的字节与仓库 `dist/` 那份 exe 的 SHA256 完全一致。
 
@@ -68,7 +68,7 @@
 | 本地录像 | `rec/relay_<时间戳>.flv`，总量上限 10 GB，超了自动删最旧，正在写的那个绝不删 |
 | 本机监看 | 一键调起播放器看 `udp://@:12345`，画面和声音都有；播放器可选（内置 VLC / 本机已装的其它播放器） |
 | OBS 联动 | 一键启动 OBS 并自动开虚拟摄像头、最小化到托盘；A 还没推流时会等画面到位再拉起 |
-| 虚拟摄像头开关 | 第 2 步里可勾选是否启用虚拟摄像头：勾上＝伴侣用 OBS Virtual Camera，取消＝伴侣用窗口捕获抓播放器 |
+| 虚拟摄像头开关 | 第 2 步里可勾选是否启用虚拟摄像头，**切换即生效**：勾上＝中继多发 12346 并拉起 OBS，伴侣用 OBS Virtual Camera；取消＝中继重启成单路（停发 12346）并关闭 OBS，伴侣用窗口捕获抓播放器 |
 | 直播伴侣联动 | 一键启动直播伴侣 |
 | 平台地址 | 可选填虎牙/斗鱼/B 站等直推地址；留空则只做本地录像 |
 | 状态总览 | 实时显示中继时长/帧率/码率、A 端是否连上、OBS 状态、录像占用、本机 IP |
@@ -134,6 +134,7 @@
 3. 想两种取画面方式二选一：
    - 勾着第 2 步的「启用虚拟摄像头」→ 点「启动 OBS」→ 点「打开伴侣」，摄像头素材选 **OBS Virtual Camera**
    - 取消勾选 → 点「启动监看画面」→ 点「打开伴侣」，用**窗口捕获**选中播放器窗口
+   开关随时可切，切了就生效：取消会立刻关掉 OBS、中继改回单路；再勾上会自动重启中继并把 OBS 拉回来。
    两种情况音频源都选「扬声器」
 
 ### A 机（发送端 / 游戏机）
@@ -237,6 +238,9 @@ OBS 退出时会把内存里的设置写回 `basic.ini` / `streamEncoder.json`�
 **12. OBS 崩溃提示框要靠 UI Automation 点。**
 上次 OBS 被强杀，下次启动会弹「检测到 OBS Studio 崩溃，是否以安全模式运行」，卡在框里场景不加载、虚拟摄像头只出 OBS 占位图。OBS 是 Qt 界面，按钮不是原生 HWND，`BM_CLICK` 点不动，必须走 `UIAutomation` 的 `InvokePattern`。程序退出时也改成先 `CloseMainWindow` 并等最多 10 秒，尽量不留崩溃标记。
 
+**13. 开关不是改配置，而是要真的切链路。**
+中继的输出路数写在 ffmpeg 启动参数里、OBS 的媒体源写在场景文件里，两者都只在进程启动时读一次。所以「取消勾选」如果只写 `settings.ini`，12346 那一路照发、OBS 照占着解码和虚拟摄像头，等于没省资源。现在的做法是：取消 → 先关 OBS（`CloseMainWindow`，10 秒未退再兜底），再把中继重启成单路；勾上 → 中继重启加回 12346，A 在推流就立刻拉起 OBS，否则等画面到位。实测单路时中继 61~70 fps、约 7 Mbps、`speed` 1.02~1.17x，与三路无差别，省下的是 OBS 那套 1080p60 解码和虚拟摄像头输出的 CPU/GPU 占用。
+
 ## 已知限制
 
 - 局域网其它设备无法直接监看（原因见上，是性能取舍）
@@ -250,6 +254,7 @@ OBS 退出时会把内存里的设置写回 `basic.ini` / `streamEncoder.json`�
 
 ## 更新记录
 
+- **v1.2.2**（2026-12）虚拟摄像头开关改成切换即生效：取消勾选立即停掉中继的 12346 那一路并关闭 OBS，勾选则自动加回 12346、按需拉起 OBS；直播中切换会先弹确认框；切换与退出共用同一套 OBS 收尾逻辑。
 - **v1.2.1**（2026-12）虚拟摄像头开关 + 黑屏修复：第 2 步可勾选是否启用；中继按开关多发/少发一路本机 12346；OBS 媒体源自动改到 `udp://0.0.0.0:12346`；A 未推流时等画面到位再拉起 OBS；自动点掉 OBS 崩溃提示框；退出时给 OBS 10 秒正常收尾。
 - **v1.2.0** 命名统一：程序名去掉方案后缀，标题栏、副标题、说明书、截图一并改齐。
 - **v1.1.0** 推流端设置：在程序内直接改本机 OBS 的服务器、密钥、分辨率帧率、编码器、码率、音频。
