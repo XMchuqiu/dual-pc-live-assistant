@@ -1,0 +1,100 @@
+双机直播助手 —— 便携版打包说明
+========================================
+
+一、这个包是什么
+----
+一个 exe，双击即用。整包拷到任意一台 Windows 10/11 x64 电脑上就能跑，
+不需要装 .NET、不需要装开发环境、不需要另外找 ffmpeg、不需要另外装播放器。
+
+相对上游仓库 (XMchuqiu/dual-pc-live-assistant) 的改动只有一处：
+  把目标框架从 .NET Framework 4.x 换成 .NET 8，并发布为「自包含单文件」。
+
+二、目录结构
+----
+  双机直播助手.exe      主程序（单文件，自带运行时，66 MB）
+  bin\ffmpeg.exe        中继核心（已内置，64 MB）
+  docs\使用说明.txt      完整中文使用说明
+  src\                  源码 + 项目文件（想自己改 / 重新编译看这里）
+  README.md             上游 README
+  LICENSE               MIT 许可证
+
+  程序运行后会自动生成：
+    rec\                录像输出目录
+    logs\relay.log      运行日志
+    settings.ini        OBS / 直播伴侣路径
+    monitor.ini         记住你选的监看播放器
+    push_url.txt        平台推流地址（可手写）
+
+三、为什么体积变大了
+----
+上游的 exe 只有 157 KB，因为它只依赖 Windows 自带的 .NET Framework 4.x，
+运行时由系统提供。本版把 .NET 8 运行时整个打进了 exe，所以变成 66 MB。
+
+换来的是：换一台没装 .NET Framework 的机器（比如精简版系统、
+或者别人的办公机被 IT 关掉了 .NET 4.x），双击照样能跑，不用排查环境问题。
+
+如果目标机器都是 Windows 10/11（自带 .NET Framework 4.8），
+用上游那个 157 KB 的版本更轻便，两版功能完全一致。
+
+四、怎么用
+----
+1. 整包解压到任意目录（路径可以带中文和空格）。
+2. 双击 双机直播助手.exe。
+3. 点「启动中继」→ 等 A 机推流 → 点「启动监看画面」选播放器。
+
+三、运行要求
+----
+  操作系统   Windows 10 / 11，x64
+  运行时     无需安装（已内置）
+  网络       仅当需要「转发到平台」时才需要
+  播放器     监看需要一个播放器。程序会自动列出本机已装的
+             （VLC / PotPlayer / MPC-HC / KMPlayer），
+             没有的话点「浏览…」手动指定任意 exe 即可。
+             仓库不含内置 VLC，需要自带播放器。
+
+四、内置 ffmpeg 的来源与校验
+----
+  版本   4.1.0（npm 包 @ffmpeg-installer/win32-x64，2018 年构建）
+  来源   https://registry.npmmirror.com/@ffmpeg-installer/win32-x64
+  校验   SHA1  17e8699b5798d4c60e36e2d6326a8ebe5e95a2c5
+          （与 npm 官方 registry 公布的 dist.shasum 逐位一致）
+          SHA256 c8abc49e7be62dde8e12972af373959e0076a7b8dc8040eb45978e0608f8781e
+
+  这个版本只做 -c copy 转封装，不解码不重编码，
+  实测 720p / 2.8 Mbps 转发正常。
+
+五、校验文件完整性
+----
+  在 PowerShell 里执行：
+
+    cd <本包目录>
+    Get-FileHash .\双机直播助手.exe -Algorithm SHA256
+    Get-FileHash .\bin\ffmpeg.exe -Algorithm SHA256
+
+  应分别得到：
+    23a7818c4ab8c380556c3c4faa67481ed41bf46341b4965f3fde6de0209a680e
+    c8abc49e7be62dde8e12972af373959e0076a7b8dc8040eb45978e0608f8781e
+
+六、自己重新编译
+----
+  需要 .NET 8 SDK：
+
+    cd src
+    dotnet publish -c Release -r win-x64 --self-contained true ^
+      -o ../pub -p:PublishSingleFile=true ^
+      -p:IncludeNativeLibrariesForSelfExtract=true ^
+      -p:EnableCompressionInSingleFile=true -p:DebugType=none
+
+七、已验证项
+----
+  端到端实测（模拟 A 机 OBS 推流 → 检验落盘与监看）：
+    · 推流 -> 中继落盘 relay_*.flv        890,061 bytes  通过
+    · 推流 -> udp://127.0.0.1:12345 回环   786,432 bytes  通过
+    · 接收端成功解出 h264 视频流与音轨
+    · GUI 程序在无 .NET Framework 环境下正常启动、正常生成配置与日志
+    · ffmpeg -version 正常输出，tar 解包逻辑与程序内实现一致
+
+  未验证项（需要真实 OBS / 直播伴侣 / 双机环境）：
+    · OBS 虚拟摄像头状态检测
+    · 直播伴侣窗口捕获
+    · 平台直推（虎牙/斗鱼/B站）

@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+
+    <AssemblyName>双机直播助手</AssemblyName>
+    <RootNamespace>DoubaoLive</RootNamespace>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <!--
+      app.manifest 里带有 DPI 声明，而 .NET 8 WinForms 会额外生成自己的 DPI 设置，
+      两者冲突会产生 WFAC010 警告。这里不让 SDK 覆盖清单（DPI 仍由 app.manifest 统一声明），
+      并把 ApplicationHighDpiMode 设为 SystemAware 与 manifest 中的 <dpiAwareness>system</dpiAwareness> 保持一致。
+    -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
+
+    <!-- 自包含单文件发布：目标机器无需安装 .NET 运行时 -->
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+
+    <!-- .NET 8 中 WebRequest/ServicePointManager 标记为过时，功能仍需保留 -->
+    <NoWarn>$(NoWarn);SYSLIB0014;SYSLIB0003</NoWarn>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- SDK 默认已包含项目目录下的 *.cs，无需重复声明 -->
+  </ItemGroup>
+
+</Project>

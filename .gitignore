@@ -26,3 +26,7 @@ push_target.txt
 Thumbs.db
 desktop.ini
 .publish/
+
+# 便携版打包产物（体积大，不入库；用 tools\build-portable.ps1 复现）
+release/
+*.zip
