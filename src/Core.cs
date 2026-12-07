@@ -7,6 +7,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -1187,6 +1188,171 @@ namespace DoubaoLive
                 return d.ShowDialog() == DialogResult.OK ? d._box.Text.Trim() : null;
             }
         }
+    }
+
+    // ================================================================
+    // 局域网自动发现（地址自动填写）
+    //
+    // 角色分工：B（接收端）开一个 UDP 12350 应答器；A（发送端）启动后定时往
+    // 广播地址问一句「谁是接收端」，B 收到就把自己当前的地址回给来源端口。
+    //
+    // 为什么是 A 问、B 答，而不是 B 一直广播：
+    //   1) 只有 B 需要「接受入站」，A 只发不收（回包是它自己出站的反向），
+    //      Windows 防火墙对已出站映射的回包是放行的，A 那边不用再放规则；
+    //   2) 每次问都拿最新状态，B 切了 RTMP/SRT 之后 A 下一次问就是新地址。
+    // 报文几十字节、5 秒一次，不碰视频流，对带宽没影响。
+    // ================================================================
+    class PeerInfo
+    {
+        public string Host = "";
+        public bool Srt;
+        public int Latency = 200;
+        public string SrtUrl = "";
+        public string RtmpUrl = "";
+        public string Key = "game";
+        public bool RelayRunning;
+        public DateTime Seen = DateTime.MinValue;
+
+        public string Server { get { return Srt ? SrtUrl : RtmpUrl; } }
+        public string ModeText
+        {
+            get { return Srt ? ("SRT " + P.SrtPort + "（延迟 " + Latency + " ms）") : ("RTMP " + P.RelayPort); }
+        }
+    }
+
+    static class PeerBeacon
+    {
+        public const int Port = 12350;
+        // 由主界面每秒同步一次，应答里带上「中继是否在跑」，A 端据此提示
+        public static volatile bool RelayRunning;
+
+        static UdpClient _srv;
+        static Thread _th;
+        static volatile bool _run;
+        static PeerInfo _cache;
+        static DateTime _cacheAt = DateTime.MinValue;
+
+        // ---------- B 端：应答 ----------
+        public static void StartServer()
+        {
+            if (_srv != null) return;
+            try
+            {
+                UdpClient u = new UdpClient();
+                u.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                u.Client.Bind(new IPEndPoint(IPAddress.Any, Port));
+                u.EnableBroadcast = true;
+                u.Client.ReceiveTimeout = 1000;
+                _srv = u;
+                _run = true;
+                _th = new Thread(ServeLoop);
+                _th.IsBackground = true;
+                _th.Name = "peer-beacon";
+                _th.Start();
+            }
+            catch
+            {
+                try { if (_srv != null) _srv.Close(); } catch { }
+                _srv = null;   // 端口被占/被防火墙拦，静默降级，不弹窗
+            }
+        }
+
+        public static void StopServer()
+        {
+            _run = false;
+            try { if (_srv != null) _srv.Close(); } catch { }
+            _srv = null;
+        }
+
+        static void ServeLoop()
+        {
+            while (_run)
+            {
+                UdpClient u = _srv;
+                if (u == null) break;
+                try
+                {
+                    IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                    byte[] b = u.Receive(ref ep);
+                    string req = Encoding.UTF8.GetString(b);
+                    if (!req.StartsWith("DPLQ|", StringComparison.Ordinal)) continue;
+                    // 自己问自己（同一台机器同时开两份）不回
+                    if (req.IndexOf("|" + P.HostName + "|", StringComparison.Ordinal) >= 0) continue;
+                    string rep = string.Join("|", new string[] {
+                        "DPLA", P.HostName, P.SrtMode ? "srt" : "rtmp", P.SrtLatencyMs.ToString(),
+                        P.SrtServerUrl, P.ServerUrl, P.StreamKey, RelayRunning ? "1" : "0"
+                    }) + "|";
+                    byte[] outb = Encoding.UTF8.GetBytes(rep);
+                    u.Send(outb, outb.Length, ep);
+                }
+                catch { }
+            }
+        }
+
+        // ---------- A 端：查询 ----------
+        public static PeerInfo Query(int waitMs)
+        {
+            UdpClient q = null;
+            try
+            {
+                q = new UdpClient();
+                q.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+                q.EnableBroadcast = true;
+                byte[] msg = Encoding.UTF8.GetBytes("DPLQ|" + P.HostName + "|");
+                IPEndPoint dst = new IPEndPoint(IPAddress.Broadcast, Port);
+                try { q.Send(msg, msg.Length, dst); } catch { }
+                // 有些路由/AP 不透 255.255.255.255，再往本网段广播地址补发一次
+                try
+                {
+                    string[] ip = P.LocalIp().Split('.');
+                    if (ip.Length == 4)
+                        q.Send(msg, msg.Length, new IPEndPoint(
+                            IPAddress.Parse(ip[0] + "." + ip[1] + "." + ip[2] + ".255"), Port));
+                }
+                catch { }
+
+                q.Client.ReceiveTimeout = 250;
+                DateTime end = DateTime.Now.AddMilliseconds(Math.Max(300, waitMs));
+                while (DateTime.Now < end)
+                {
+                    try
+                    {
+                        IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                        byte[] b = q.Receive(ref ep);
+                        string rep = Encoding.UTF8.GetString(b);
+                        if (!rep.StartsWith("DPLA|", StringComparison.Ordinal)) continue;
+                        string[] f = rep.Split('|');
+                        if (f.Length < 8) continue;
+                        if (f[1] == P.HostName) continue;
+                        PeerInfo p = new PeerInfo();
+                        p.Host = f[1];
+                        p.Srt = f[2] == "srt";
+                        int.TryParse(f[3], out p.Latency);
+                        p.SrtUrl = f[4];
+                        p.RtmpUrl = f[5];
+                        p.Key = f[6];
+                        p.RelayRunning = f[7] == "1";
+                        p.Seen = DateTime.Now;
+                        _cache = p; _cacheAt = DateTime.Now;
+                        return p;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally { try { if (q != null) q.Close(); } catch { } }
+            return null;
+        }
+
+        public static PeerInfo Cached(int maxAgeSec)
+        {
+            PeerInfo p = _cache;
+            if (p == null) return null;
+            if ((DateTime.Now - _cacheAt).TotalSeconds > maxAgeSec) return null;
+            return p;
+        }
+
+        public static void ClearCache() { _cache = null; _cacheAt = DateTime.MinValue; }
     }
 
     // 选监看用的播放器：内置 VLC 优先，也列出本机已装的其它播放器，或手动指定 exe

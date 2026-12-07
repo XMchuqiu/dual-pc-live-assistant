@@ -36,6 +36,8 @@ namespace DoubaoLive
         ComboBox _prof, _res, _fps, _enc, _bit, _abit;
         Label _tip, _url, _status, _note;
         Button _write, _restore, _close;
+        PeerInfo _peer;        // 局域网里自动发现的接收端（有它就用它的地址，不看本机 settings.ini）
+        string _srvUrl = "";   // 当前界面显示的服务器地址，写入时原样落盘
 
         string _root;      // OBS 配置根目录（含 basic\profiles）
         string _profDir;   // 当前选中方案的目录
@@ -81,7 +83,10 @@ namespace DoubaoLive
             _host = AddText(S(150), y, S(330));
             _host.TextChanged += delegate { UpdateUrl(); };
 
-            Button clip = AddBtn("从剪贴板", S(490), y - S(2), S(96));
+            Button find = AddBtn("自动发现", S(488), y - S(2), S(92));
+            find.Click += delegate { TryAutoDiscover(true); };
+
+            Button clip = AddBtn("剪贴板", S(586), y - S(2), S(86));
             clip.Click += delegate { PasteClipboard(); };
 
             _url = new Label();
@@ -169,6 +174,7 @@ namespace DoubaoLive
             LoadProfiles();
             UpdateUrl();
             RefreshStatus();
+            TryAutoDiscover(false);
         }
 
         // ---------- 布局小工具 ----------
@@ -220,6 +226,12 @@ namespace DoubaoLive
         // 普通安装：%APPDATA%\obs-studio。便携版：<OBS 目录>\config\obs-studio
         string FindObsConfigRoot()
         {
+            return ConfigRoot();
+        }
+
+        // static 版：A 端自动填写时也要找配置目录，不依赖窗口实例
+        public static string ConfigRoot()
+        {
             try
             {
                 string obsDir = P.ObsDir;
@@ -247,10 +259,17 @@ namespace DoubaoLive
         // 靠这个才知道用户选的方案是不是真的正在生效。
         string ReadActiveProfile()
         {
+            return ActiveProfile(_root);
+        }
+
+        // OBS 把「当前用哪个配置方案」记在 user.ini 的 [Basic] Profile 里。
+        // 靠这个才知道用户选的方案是不是真的正在生效。
+        public static string ActiveProfile(string root)
+        {
             try
             {
-                if (_root.Length == 0) return "";
-                string ui = Path.Combine(_root, "user.ini");
+                if (root.Length == 0) return "";
+                string ui = Path.Combine(root, "user.ini");
                 if (!File.Exists(ui)) return "";
                 IniDoc doc = IniDoc.Load(ui);
                 string p = doc.Get("Basic", "Profile");
@@ -339,7 +358,7 @@ namespace DoubaoLive
             }
             catch { }
 
-            Match hm = Regex.Match(server, @"rtmp://([^:/]+)");
+            Match hm = Regex.Match(server, @"(?:rtmp|srt)://([^:/?]+)");
             _host.Text = hm.Success ? hm.Groups[1].Value : "";
             if (_key.Text.Length == 0) _key.Text = P.StreamKey;
 
@@ -405,6 +424,34 @@ namespace DoubaoLive
             return 0;
         }
 
+        // 局域网自动发现：问一句「谁是接收端」，B 机程序会把自己的地址回过来。
+        // 用它的地址而不是本机 settings.ini，是因为模式（RTMP/SRT）以 B 机实际监听为准。
+        void TryAutoDiscover(bool userClick)
+        {
+            PeerInfo p = PeerBeacon.Query(900);
+            if (p == null)
+            {
+                _peer = null;
+                if (userClick)
+                    _status.Text = "没发现接收端：确认 B 机的「双机直播助手」已启动、两台在同一局域网（同一路由器下）。";
+                return;
+            }
+            ApplyPeer(p);
+            _status.Text = "已自动发现接收端：" + p.Host + "（" + p.ModeText
+                         + (p.RelayRunning ? "，中继运行中" : "，中继还没启动") + "）\r\n"
+                         + "服务器：" + p.Server + (p.Srt ? "　密钥留空" : "　密钥 " + p.Key);
+        }
+
+        void ApplyPeer(PeerInfo p)
+        {
+            _peer = p;
+            _host.Text = p.Host;
+            _key.Text = p.Srt ? "" : p.Key;
+            UpdateUrl();
+            _tip.Text = "已自动发现接收端 " + p.Host + "，地址已填好（不用手输）。\r\n"
+                      + "这次改的是本机（推流端 A）的 OBS；写入前会先关掉 OBS 并备份原配置。";
+        }
+
         void PasteClipboard()
         {
             try
@@ -424,13 +471,23 @@ namespace DoubaoLive
             string h = _host.Text.Trim();
             if (h.Length == 0)
             {
+                _srvUrl = "";
                 _url.Text = P.SrtMode ? "（还没填接收端；形如 srt://主机名:9000?mode=caller）"
                                       : "（还没填接收端；形如 rtmp://主机名:1935/live）";
                 return;
             }
-            _url.Text = P.SrtMode
+            // 自动发现的接收端优先：地址和模式都以 B 机实际监听为准，
+            // 本机 settings.ini 里的 Transport 只是「本机当接收端时」才用
+            if (_peer != null && h == _peer.Host && _peer.Server.Length > 0)
+            {
+                _srvUrl = _peer.Server;
+                _url.Text = _srvUrl + (_peer.Srt ? "　（密钥留空）" : "　（密钥 " + _peer.Key + "）");
+                return;
+            }
+            _srvUrl = P.SrtMode
                 ? ("srt://" + h + ":" + P.SrtPort + "?mode=caller&latency=" + P.SrtLatencyMs)
                 : ("rtmp://" + h + ":" + P.RelayPort + "/live");
+            _url.Text = _srvUrl;
         }
 
         void RefreshStatus()
@@ -519,6 +576,102 @@ namespace DoubaoLive
             return "obs_x264";
         }
 
+        // ---------- A 端自动填写 ----------
+        //
+        // 只改 service.json 里的服务器和密钥，不动分辨率/码率/编码器：
+        // A 端可能已经调过自己的编码参数，自动填写不该把它冲掉。
+        public static bool AutoWriteTarget(PeerInfo peer, out string msg)
+        {
+            msg = "";
+            if (Obs.Running())
+            {
+                msg = "OBS 正在运行，关掉 OBS 后会自动写入";
+                return false;
+            }
+            string root = ConfigRoot();
+            if (root.Length == 0)
+            {
+                msg = "本机没找到 OBS 配置目录（OBS 要先启动过一次）";
+                return false;
+            }
+            string prof = ActiveProfile(root);
+            if (prof.Length == 0) prof = NewestProfile(root);
+            if (prof.Length == 0)
+            {
+                msg = "OBS 里还没有配置方案";
+                return false;
+            }
+            string dir = Path.Combine(root, Path.Combine("basic", "profiles"));
+            dir = Path.Combine(dir, prof);
+            if (!Directory.Exists(dir))
+            {
+                msg = "OBS 配置方案「" + prof + "」目录不存在";
+                return false;
+            }
+
+            try
+            {
+                string sj = Path.Combine(dir, "service.json");
+                string cur = File.Exists(sj) ? File.ReadAllText(sj, Encoding.UTF8) : "";
+                string curSrv = Regex.Match(cur, "\"server\"\\s*:\\s*\"(.+?)\"").Groups[1].Value;
+                if (curSrv == peer.Server)
+                {
+                    msg = "OBS 方案「" + prof + "」已经就是这个地址";
+                    return false;
+                }
+                if (File.Exists(sj))
+                {
+                    string bak = Path.Combine(dir, "service.json.auto.bak");
+                    try { File.Copy(sj, bak, true); } catch { }
+                }
+                string pushKey = peer.Srt ? "" : peer.Key;
+                string text = "{\r\n"
+                            + "    \"type\": \"rtmp_custom\",\r\n"
+                            + "    \"settings\": {\r\n"
+                            + "        \"server\": \"" + peer.Server + "\",\r\n"
+                            + "        \"use_auth\": false,\r\n"
+                            + "        \"bwtest\": false,\r\n"
+                            + "        \"key\": \"" + pushKey + "\"\r\n"
+                            + "    }\r\n"
+                            + "}";
+                File.WriteAllText(sj, text, new UTF8Encoding(false));
+
+                // 回读确认，别出现「写了但没生效」
+                string after = File.ReadAllText(sj, Encoding.UTF8);
+                if (Regex.Match(after, "\"server\"\\s*:\\s*\"(.+?)\"").Groups[1].Value != peer.Server)
+                {
+                    msg = "写入后回读不一致";
+                    return false;
+                }
+                msg = "已写入 OBS 方案「" + prof + "」";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                msg = "写入失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        static string NewestProfile(string root)
+        {
+            try
+            {
+                string dirs = Path.Combine(root, Path.Combine("basic", "profiles"));
+                string best = "";
+                DateTime bestAt = DateTime.MinValue;
+                foreach (string d in Directory.GetDirectories(dirs))
+                {
+                    string bi = Path.Combine(d, "basic.ini");
+                    if (!File.Exists(bi)) continue;
+                    DateTime t = File.GetLastWriteTime(bi);
+                    if (t > bestAt) { bestAt = t; best = Path.GetFileName(d); }
+                }
+                return best;
+            }
+            catch { return ""; }
+        }
+
         // ---------- 写入 ----------
 
         void DoWrite()
@@ -583,14 +736,14 @@ namespace DoubaoLive
             if (!Backup(out backup)) return;
 
             string err;
-            if (!ApplyTo(_profDir, w, h, fps, bitrate, abit, encId, key, host, out err))
+            if (!ApplyTo(_profDir, w, h, fps, bitrate, abit, encId, _srvUrl, key, out err))
             {
                 MessageBox.Show(this, "写入失败：\r\n" + err + "\r\n\r\n原配置已备份在：\r\n" + backup,
                     "推流端设置", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
-            string problems = VerifyTo(_profDir, w, h, fps, bitrate, encId, key, host);
+            string problems = VerifyTo(_profDir, w, h, fps, bitrate, encId, _srvUrl, key);
 
             // 先按文件回填界面，再把「写好了、备份在哪」盖到状态栏上，
             // 反过来会被 RefreshStatus 冲掉
@@ -600,10 +753,8 @@ namespace DoubaoLive
             StringBuilder ok = new StringBuilder();
             ok.AppendLine("设置已写入 OBS 配置「" + Path.GetFileName(_profDir) + "」。");
             ok.AppendLine();
-            ok.AppendLine("服务器：" + (P.SrtMode
-                ? ("srt://" + host + ":" + P.SrtPort + "?mode=caller&latency=" + P.SrtLatencyMs)
-                : ("rtmp://" + host + ":" + P.RelayPort + "/live")));
-            ok.AppendLine("密钥：" + (P.SrtMode ? "（SRT 留空）" : key));
+            ok.AppendLine("服务器：" + _srvUrl);
+            ok.AppendLine("密钥：" + (_srvUrl.StartsWith("srt://") ? "（SRT 留空）" : key));
             ok.AppendLine("画面：" + w + " × " + h + " @ " + fps + "fps，" + bitrate + " kbps CBR");
             ok.AppendLine("编码器：" + encId + "　音频：48kHz 立体声 " + abit + " kbps");
             ok.AppendLine();
@@ -732,7 +883,7 @@ namespace DoubaoLive
         // 不依赖窗口实例。参数含义与界面上一一对应。
         public static bool ApplyTo(string profDir,
                    int w, int h, int fps, int bitrate, int abit, string encId,
-                   string key, string host, out string err)
+                   string srvUrl, string key, out string err)
         {
             err = "";
             try
@@ -764,10 +915,7 @@ namespace DoubaoLive
 
                 // 2) service.json —— 推流目的地
                 // SRT 时 server 就是一整串 srt:// 地址，key 留空（OBS 会把它拼进 URL，非空会污染地址）
-                string srvUrl = P.SrtMode
-                    ? ("srt://" + host + ":" + P.SrtPort + "?mode=caller&latency=" + P.SrtLatencyMs)
-                    : ("rtmp://" + host + ":" + P.RelayPort + "/live");
-                string pushKey = P.SrtMode ? "" : key;
+                string pushKey = srvUrl.StartsWith("srt://") ? "" : key;
                 string sj = "{\r\n"
                           + "    \"type\": \"rtmp_custom\",\r\n"
                           + "    \"settings\": {\r\n"
@@ -806,7 +954,7 @@ namespace DoubaoLive
             }
         }
 
-        public static string VerifyTo(string profDir, int w, int h, int fps, int bitrate, string encId, string key, string host)
+        public static string VerifyTo(string profDir, int w, int h, int fps, int bitrate, string encId, string srvUrl, string key)
         {
             StringBuilder bad = new StringBuilder();
             try
@@ -823,11 +971,10 @@ namespace DoubaoLive
                 Chk(bad, "编码器", ini.Get("AdvOut", "Encoder"), encId);
 
                 string sj = File.ReadAllText(Path.Combine(profDir, "service.json"), Encoding.UTF8);
-                string wantSrv = P.SrtMode
-                    ? ("srt://" + host + ":" + P.SrtPort + "?mode=caller&latency=" + P.SrtLatencyMs)
-                    : ("rtmp://" + host + ":" + P.RelayPort + "/live");
+                string wantSrv = srvUrl;
                 Chk(bad, "服务器", Regex.Match(sj, "\"server\"\\s*:\\s*\"(.+?)\"").Groups[1].Value, wantSrv);
-                Chk(bad, "密钥", Regex.Match(sj, "\"key\"\\s*:\\s*\"(.+?)\"").Groups[1].Value, P.SrtMode ? "" : key);
+                Chk(bad, "密钥", Regex.Match(sj, "\"key\"\\s*:\\s*\"(.+?)\"").Groups[1].Value,
+                    srvUrl.StartsWith("srt://") ? "" : key);
 
                 string se = File.ReadAllText(Path.Combine(profDir, "streamEncoder.json"), Encoding.UTF8);
                 Chk(bad, "码率", Regex.Match(se, "\"bitrate\"\\s*:\\s*(\\d+)").Groups[1].Value, bitrate.ToString());

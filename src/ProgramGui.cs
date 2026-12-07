@@ -38,6 +38,9 @@ namespace DoubaoLive
         CheckBox _chkSrt;    // 第 1 步里的开关：A→B 传输走 SRT 还是 RTMP
         bool _srtSyncing;    // 程序自己改传输开关时的重入保护
         bool _obsPending;    // 已点「启动 OBS」但 A 还没推流，等画面到了自动拉起
+        PeerInfo _peer;      // 本机当中继没开时，自动发现的接收端（A 端用）
+        DateTime _peerCheckedAt = DateTime.MinValue;
+        string _peerApplied = "";   // 上一次自动写进 OBS 的地址，避免每轮都重写文件
         bool _vcamSyncing;   // 程序自己改勾选状态时的重入保护
         Process _monitorProc;
         string _monitorPath;
@@ -55,6 +58,7 @@ namespace DoubaoLive
             _sc = DpiScale.Factor();
             if (_sc < 0.7f || _sc > 5f) _sc = 1f;
             KillStaleFfmpeg();   // 上次异常退出残留的 ffmpeg 会一直占着 1935，启动时先清掉
+            PeerBeacon.StartServer();   // 局域网上应答「谁是接收端」，A 机据此自动填写地址
 
             AutoScaleMode = AutoScaleMode.None;
             BuildUi();
@@ -423,10 +427,13 @@ namespace DoubaoLive
             _small[0] = SmallButton(card, "复制推流地址");
             _small[0].Click += delegate
             {
-                if (P.SrtMode)
-                    Copy(P.SrtServerUrl, "SRT 地址已复制：A 端 OBS 选「自定义」，服务器填这一整串，密钥留空");
+                // 本机是中继（B）时复制自己的地址；本机是推流端（A）且已自动发现 B，就复制 B 的
+                string url = (!_relay.Running && _peer != null) ? _peer.Server : P.PushServerUrl;
+                bool srt = (!_relay.Running && _peer != null) ? _peer.Srt : P.SrtMode;
+                if (srt)
+                    Copy(url, "SRT 地址已复制：A 端 OBS 选「自定义」，服务器填这一整串，密钥留空");
                 else
-                    Copy(P.ServerUrl, "服务器地址已复制；串流密钥是 " + P.StreamKey);
+                    Copy(url, "服务器地址已复制；串流密钥是 " + ((!_relay.Running && _peer != null) ? _peer.Key : P.StreamKey));
             };
             _small[1] = SmallButton(card, "复制监看地址");
             _small[1].Click += delegate { Copy(P.LocalUrl, "本机监看地址已复制，用 VLC 打开就有画面有声音"); };
@@ -937,11 +944,45 @@ namespace DoubaoLive
             catch { }
         }
 
+        // A 端自动填写：本机没在当中继时，定期问局域网「谁是接收端」，
+        // 拿到地址就（OBS 没运行时）直接写进本机 OBS 的 service.json。
+        // 4 秒问一次，报文几十字节，对推流没有影响。
+        void CheckPeer()
+        {
+            if (_relay.Running) { _peer = null; return; }
+            if ((DateTime.Now - _peerCheckedAt).TotalSeconds < 4) return;
+            _peerCheckedAt = DateTime.Now;
+
+            PeerInfo p = PeerBeacon.Query(800);
+            if (p == null)
+            {
+                if (PeerBeacon.Cached(20) == null) _peer = null;
+                return;
+            }
+            _peer = p;
+            if (!p.RelayRunning) return;      // 接收端中继没开，地址先不写
+            if (_peerApplied == p.Server) return;
+
+            string msg;
+            if (SenderForm.AutoWriteTarget(p, out msg))
+            {
+                _peerApplied = p.Server;
+                Hint("已自动填写本机 OBS 地址：" + p.Server + "（" + msg + "）", "ok");
+                AppendLog("[自动填写] " + p.Host + " " + p.ModeText + " → " + msg);
+            }
+            else if (Obs.Running() && msg.IndexOf("OBS 正在运行", StringComparison.Ordinal) >= 0)
+            {
+                Hint("已发现接收端 " + p.Host + "（" + p.ModeText + "）；" + msg, "sub");
+            }
+        }
+
         void RefreshState()
         {
             if (IsDisposed) return;
             bool relayRun = _relay.Running;
             bool streaming = _relay.Streaming;
+            PeerBeacon.RelayRunning = relayRun;   // 应答里要带「中继是否在跑」
+            CheckPeer();
             bool obsRun = Obs.Running();
             if (obsRun) Obs.AutoHeal();   // OBS 卡在「未正确关闭」提示框时替用户点掉
             bool vcam = obsRun && Obs.VirtualCamOn();
@@ -991,10 +1032,26 @@ namespace DoubaoLive
                     ? "OBS 读本机 12346，虚拟摄像头供给直播伴侣当「摄像头」素材"
                     : "虚拟摄像头已关闭：伴侣改用「窗口采集」抓 VLC 窗口");
 
-            SetRow(2, "已生成", _th.Sub, "复制地址",
-                P.SrtMode
-                    ? ("SRT 地址 " + P.SrtServerUrl + " ｜ 密钥留空（A 端 OBS 选「自定义」填这一整串）")
-                    : ("服务器 " + P.ServerUrl + " ｜ 密钥 " + P.StreamKey + "（用主机名，重启换 IP 也不用改）"));
+            if (relayRun)
+            {
+                SetRow(2, "已生成", _th.Sub, "复制地址",
+                    (P.SrtMode
+                        ? ("SRT 地址 " + P.SrtServerUrl + " ｜ 密钥留空（A 端 OBS 选「自定义」填这一整串）")
+                        : ("服务器 " + P.ServerUrl + " ｜ 密钥 " + P.StreamKey + "（用主机名，重启换 IP 也不用改）"))
+                    + "；已在局域网应答 A 机的自动发现");
+            }
+            else
+            {
+                PeerInfo peer = _peer != null ? _peer : PeerBeacon.Cached(20);
+                if (peer != null)
+                    SetRow(2, "已发现接收端", _th.Ok, "复制地址",
+                        "B 机 " + peer.Host + " · " + peer.ModeText
+                        + (peer.RelayRunning ? "" : "（中继还没启动）")
+                        + (_peerApplied == peer.Server ? "；本机 OBS 地址已自动填写" : "；OBS 关闭后自动写入"));
+                else
+                    SetRow(2, "自动发现地址", _th.Sub, "复制地址",
+                        "等待发现接收端…（B 机程序启动后会自动填好地址，不用手输或复制）");
+            }
 
             SetRow(3, streaming ? "可以开播" : "等待上游画面",
                 streaming ? _th.Warn : _th.Sub, "打开伴侣",
@@ -1382,6 +1439,7 @@ namespace DoubaoLive
         {
             if (disposing)
             {
+                PeerBeacon.StopServer();
                 ReleaseAll();
                 if (_uiTimer != null) _uiTimer.Dispose();
                 if (_cleanTimer != null) _cleanTimer.Dispose();
