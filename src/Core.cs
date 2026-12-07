@@ -1,8 +1,9 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -1065,6 +1066,515 @@ namespace DoubaoLive
             P.IniWrite("OBS", _obs.Text.Trim());
             P.IniWrite("Mate", _mate.Text.Trim());
             P.ResetToolCache();
+        }
+    }
+
+    // ================================================================
+    // ffmpeg 自动安装
+    //
+    // 换一台电脑、只拷了 exe 的时候，bin 目录里不会有 ffmpeg，中继起不来。
+    // 这里让程序自己下载并装好，用户不用去官网找、不用配环境变量。
+    // 装的位置就是本程序自己的 bin\ffmpeg.exe，不碰系统任何地方，
+    // 删程序目录就等于完全卸载。
+    //
+    // 下载源怎么选的（本机实测，不是抄来的列表）：
+    //   gyan.dev（ffmpeg 官方 Windows 构建站） 113 MB，实测 0.01 MB/s → 要 170 分钟，废弃
+    //   GitHub BtbN 构建                       196 MB，连接直接超时，国内基本不可用
+    //   淘宝镜像 npm 包（@ffmpeg-installer）    21 MB，实测 16 MB/s → 1.3 秒下完
+    // 所以首选淘宝镜像，npm 官方源第二，gyan.dev 只做最后兜底。
+    // 这个包里的 ffmpeg 是 2018 年的构建，但本程序只做 -c copy 转封装，
+    // 实测 720p/2.8 Mbps 转发正常，够用。
+    // ================================================================
+    static class FfmpegInstaller
+    {
+        class Source
+        {
+            public string Name;
+            public string Url;
+            public bool Zip;        // true = zip 包，false = tar.gz（npm 包）
+            public string SizeText;
+            public string Entry;    // 包内要找的成员名
+        }
+
+        static readonly Source[] Sources = new Source[]
+        {
+            new Source {
+                Name  = "淘宝镜像（国内最快）",
+                Url   = "https://registry.npmmirror.com/@ffmpeg-installer/win32-x64/-/win32-x64-4.1.0.tgz",
+                Zip   = false, SizeText = "21 MB", Entry = "ffmpeg.exe" },
+            new Source {
+                Name  = "npm 官方源",
+                Url   = "https://registry.npmjs.org/@ffmpeg-installer/win32-x64/-/win32-x64-4.1.0.tgz",
+                Zip   = false, SizeText = "21 MB", Entry = "ffmpeg.exe" },
+            new Source {
+                Name  = "gyan.dev 官方构建（国内很慢，兜底）",
+                Url   = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+                Zip   = true,  SizeText = "114 MB", Entry = "/bin/ffmpeg.exe" }
+        };
+
+        public static bool Missing()
+        {
+            try { return !File.Exists(P.Ffmpeg); }
+            catch { return true; }
+        }
+
+        // 界面调用这个：弹下载窗口，装好返回 true，失败时 error 里有原因和手动办法
+        public static bool Install(IWin32Window owner, out string error)
+        {
+            bool ok;
+            using (DownloadForm d = new DownloadForm())
+            {
+                d.ShowDialog(owner);
+                ok = d.Success;
+                error = ok ? "" : d.Error;
+            }
+            return ok;
+        }
+
+        // 干活的部分：下载 → 解出 ffmpeg.exe → 试跑校验 → 换成正式文件名
+        internal static bool InstallCore(DownloadForm ui, out string error)
+        {
+            error = "";
+            string binDir = Path.GetDirectoryName(P.Ffmpeg);
+            string dlFile = Path.Combine(binDir, "ffmpeg.download");
+            string tmpExe = Path.Combine(binDir, "ffmpeg.new.exe");
+            StringBuilder fails = new StringBuilder();
+
+            try { Directory.CreateDirectory(binDir); }
+            catch (Exception ex) { error = "建不了 bin 目录：" + ex.Message; return false; }
+
+            // 老系统默认可能只开 TLS 1.0，https 会直接握手失败，这里强制 1.2
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; }
+            catch { }
+
+            // 取消或出错时统一清场：bin 目录里不能留半个下载包、半个 exe
+            Action wipe = delegate
+            {
+                try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                try { if (File.Exists(dlFile)) File.Delete(dlFile); } catch { }
+            };
+
+            foreach (Source s in Sources)
+            {
+                if (ui.Cancelled) { wipe(); error = "已取消安装。"; return false; }
+
+                try
+                {
+                    ui.Status = "正在连接 " + s.Name + " …";
+                    ui.Percent = 0;
+                    ui.Detail = "";
+                    Download(s, dlFile, ui);
+
+                    // 下载完到落盘之间用户可能已经点了取消，每跨一步都再确认一次。
+                    // 之前只在下载后查一次，结果"解压时才点取消"会被忽略，而且会误报失败。
+                    if (ui.Cancelled) { wipe(); error = "已取消安装。"; return false; }
+
+                    ui.Status = "正在从压缩包里解出 ffmpeg.exe …";
+                    ui.Percent = 1000;
+                    ui.Detail = "";
+
+                    bool got = s.Zip
+                        ? ExtractZip(dlFile, s.Entry, tmpExe)
+                        : ExtractTarGz(dlFile, s.Entry, tmpExe);
+                    if (!got) throw new Exception("包里没找到 ffmpeg.exe，包结构可能变了");
+                    if (ui.Cancelled) { wipe(); error = "已取消安装。"; return false; }
+
+                    ui.Status = "正在校验解出来的 ffmpeg 能不能跑 …";
+                    if (!Verify(tmpExe)) throw new Exception("解出来的 ffmpeg 无法运行（文件损坏或不是 64 位）");
+                    if (ui.Cancelled) { wipe(); error = "已取消安装。"; return false; }
+
+                    if (File.Exists(P.Ffmpeg))
+                    {
+                        try { File.Delete(P.Ffmpeg); }
+                        catch { throw new Exception("旧的 ffmpeg.exe 删不掉，可能正被占用，先把中继停掉再试"); }
+                    }
+                    File.Move(tmpExe, P.Ffmpeg);   // 落到这一步就算装好了，之后不再响应取消
+
+                    try { File.Delete(dlFile); } catch { }
+                    long mb = new FileInfo(P.Ffmpeg).Length / (1024 * 1024);
+                    ui.Status = "安装完成";
+                    ui.Detail = "bin\\ffmpeg.exe  " + mb + " MB";
+                    error = "";
+                    return true;
+                }
+                catch (OperationCanceledException)
+                {
+                    wipe();
+                    error = "已取消安装。";
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    // 取消时 Abort 会抛 WebException，别当成"这个源坏了"记一笔
+                    if (ui.Cancelled) { wipe(); error = "已取消安装。"; return false; }
+                    fails.Append("· " + s.Name + "：" + Short(ex.Message) + "\r\n");
+                    wipe();
+                }
+            }
+
+            error = "自动安装没成功，三个源都试过了：\r\n" + fails.ToString()
+                  + "\r\n手动解决（任选一种，都不难）：\r\n"
+                  + "1）从另一台装好的电脑，把整个「双机直播」文件夹拷过来（里面有 bin\\ffmpeg.exe）；\r\n"
+                  + "2）浏览器打开下面这个地址下载，用 7-Zip 或 WinRAR 解开，\r\n"
+                  + "   把里面的 ffmpeg.exe 放到本程序的 bin 目录下，文件名保持 ffmpeg.exe：\r\n"
+                  + "   https://registry.npmmirror.com/@ffmpeg-installer/win32-x64/-/win32-x64-4.1.0.tgz";
+            return false;
+        }
+
+        static void Download(Source s, string dest, DownloadForm ui)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(s.Url);
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DualPcLiveAssistant";
+            req.Timeout = 20000;            // 连上要多久
+            req.ReadWriteTimeout = 30000;   // 中途卡住多久算断
+            req.AllowAutoRedirect = true;
+            ui.Current = req;               // 让"取消"能直接 Abort，不用等超时
+
+            try
+            {
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    long total = resp.ContentLength;
+                    using (Stream rs = resp.GetResponseStream())
+                    using (FileStream fs = new FileStream(dest, FileMode.Create, FileAccess.Write,
+                                                          FileShare.None, 131072))
+                    {
+                        byte[] buf = new byte[131072];
+                        long got = 0;
+                        Stopwatch sw = Stopwatch.StartNew();
+                        while (true)
+                        {
+                            if (ui.Cancelled) throw new OperationCanceledException();
+                            int n = rs.Read(buf, 0, buf.Length);
+                            if (n <= 0) break;
+                            fs.Write(buf, 0, n);
+                            got += n;
+                            ui.UpdateProgress(got, total, sw.Elapsed.TotalSeconds);
+                        }
+                        if (ui.Cancelled) throw new OperationCanceledException();
+                        if (total > 0 && got < total)
+                            throw new Exception("下载不完整（只收到 " + (got / 1048576) + " MB）");
+                        if (got < 1024 * 1024)
+                            throw new Exception("下到的文件太小（" + got + " 字节），不像安装包");
+                    }
+                }
+            }
+            finally
+            {
+                ui.Current = null;
+            }
+        }
+
+        // 试跑一次 ffmpeg -version，能打印版本号才算真的可用
+        static bool Verify(string exe)
+        {
+            try
+            {
+                ProcessStartInfo si = new ProcessStartInfo(exe, "-version");
+                si.UseShellExecute = false;
+                si.CreateNoWindow = true;
+                si.RedirectStandardOutput = true;
+                si.RedirectStandardError = true;
+                using (Process p = Process.Start(si))
+                {
+                    string o = p.StandardOutput.ReadToEnd();
+                    string e = p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(8000)) { try { p.Kill(); } catch { } return false; }
+                    return p.ExitCode == 0 &&
+                           (o + e).IndexOf("ffmpeg version", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        // ---- tar.gz 解压：只认 ustar 头，够读 npm 的包 ----
+        static string CStr(byte[] b, int off, int len)
+        {
+            int end = off;
+            while (end < off + len && b[end] != 0) end++;
+            return Encoding.UTF8.GetString(b, off, end - off);
+        }
+
+        static long Octal(byte[] b, int off, int len)
+        {
+            string s = Encoding.ASCII.GetString(b, off, len).Trim('\0', ' ');
+            if (s.Length == 0) return 0;
+            try { return Convert.ToInt64(s, 8); }
+            catch { return 0; }
+        }
+
+        static bool ReadExact(Stream s, byte[] buf, int len)
+        {
+            int got = 0;
+            while (got < len)
+            {
+                int n = s.Read(buf, got, len - got);
+                if (n <= 0) return false;
+                got += n;
+            }
+            return true;
+        }
+
+        static void SkipExact(Stream s, long len)
+        {
+            byte[] buf = new byte[8192];
+            long left = len;
+            while (left > 0)
+            {
+                int n = s.Read(buf, 0, (int)Math.Min(buf.Length, left));
+                if (n <= 0) return;
+                left -= n;
+            }
+        }
+
+        static bool ExtractTarGz(string tgz, string wantSuffix, string dest)
+        {
+            using (FileStream fs = new FileStream(tgz, FileMode.Open, FileAccess.Read))
+            using (GZipStream gz = new GZipStream(fs, CompressionMode.Decompress))
+            {
+                byte[] hdr = new byte[512];
+                while (true)
+                {
+                    if (!ReadExact(gz, hdr, 512)) return false;
+
+                    bool allZero = true;
+                    for (int i = 0; i < 512; i++) if (hdr[i] != 0) { allZero = false; break; }
+                    if (allZero) return false;      // 两个全零块表示结束
+
+                    string name = CStr(hdr, 0, 100).Replace('\\', '/');
+                    long size = Octal(hdr, 124, 12);
+                    char type = (char)hdr[156];
+                    bool isFile = type == '0' || type == '\0' || type == '7';
+
+                    if (isFile && name.EndsWith(wantSuffix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        using (FileStream o = new FileStream(dest, FileMode.Create, FileAccess.Write))
+                        {
+                            byte[] buf = new byte[65536];
+                            long left = size;
+                            while (left > 0)
+                            {
+                                int n = (int)Math.Min(buf.Length, left);
+                                if (!ReadExact(gz, buf, n)) return false;
+                                o.Write(buf, 0, n);
+                                left -= n;
+                            }
+                        }
+                        return true;
+                    }
+
+                    SkipExact(gz, (size + 511) / 512 * 512);
+                }
+            }
+        }
+
+        // ---- zip 解压：官方包是 zip ----
+        static bool ExtractZip(string zip, string wantSuffix, string dest)
+        {
+            using (ZipArchive za = ZipFile.OpenRead(zip))
+            {
+                foreach (ZipArchiveEntry en in za.Entries)
+                {
+                    string n = en.FullName.Replace('\\', '/');
+                    if (!n.EndsWith(wantSuffix, StringComparison.OrdinalIgnoreCase)) continue;
+                    using (Stream i = en.Open())
+                    using (FileStream o = new FileStream(dest, FileMode.Create, FileAccess.Write))
+                    {
+                        byte[] buf = new byte[65536];
+                        int r;
+                        while ((r = i.Read(buf, 0, buf.Length)) > 0) o.Write(buf, 0, r);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static string Short(string s)
+        {
+            s = (s ?? "").Replace("\r", " ").Replace("\n", " ");
+            return s.Length > 110 ? s.Substring(0, 110) + "…" : s;
+        }
+    }
+
+    // 下载进度窗口。真正的下载在后台线程，界面靠定时器读状态刷新，
+    // 这样 100 MB 下载也不会把界面卡死（Windows 会标"未响应"）。
+    class DownloadForm : Form
+    {
+        readonly Label _title = new Label();
+        readonly Label _status = new Label();
+        readonly ProgressBar _bar = new ProgressBar();
+        readonly Label _detail = new Label();
+        readonly Button _cancel = new Button();
+        readonly System.Windows.Forms.Timer _timer = new System.Windows.Forms.Timer();
+
+        float _sc = 1f;
+        int S(int v) { return (int)Math.Round(v * _sc); }
+
+        public volatile bool Cancelled = false;
+        public volatile int Percent = 0;
+        public volatile string Status = "准备中…";
+        public volatile string Detail = "";
+        public volatile bool Indeterminate = false;
+        public volatile HttpWebRequest Current = null;   // 正在进行的请求，取消时直接 Abort
+        public bool Success = false;
+        public string Error = "";
+
+        public DownloadForm()
+        {
+            _sc = DpiScale.Factor();
+            if (_sc < 0.7f || _sc > 5f) _sc = 1f;
+
+            AutoScaleMode = AutoScaleMode.None;
+            Theme th = Theme.Create();
+
+            Text = "安装 ffmpeg";
+            ClientSize = new Size(S(580), S(250));
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;   // 只在构造时设一次，不来回改（改会触发句柄重建）
+            try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { }
+            Font = new Font("Microsoft YaHei UI", 9F);
+            BackColor = th.Bg;
+            ForeColor = th.Text;
+
+            _title.Text = "正在安装 ffmpeg";
+            _title.Font = new Font("Microsoft YaHei UI", 11.5F, FontStyle.Bold);
+            _title.ForeColor = th.Text;
+            _title.SetBounds(S(20), S(18), S(540), S(28));
+            Controls.Add(_title);
+
+            Label sub = new Label();
+            sub.Text = "中继要靠它转发视频。只装到本程序自己的 bin 目录，不碰系统其它地方。";
+            sub.ForeColor = th.Sub;
+            sub.SetBounds(S(20), S(50), S(540), S(22));
+            Controls.Add(sub);
+
+            _bar.SetBounds(S(20), S(84), S(540), S(18));
+            _bar.Minimum = 0;
+            _bar.Maximum = 1000;
+            _bar.Style = ProgressBarStyle.Continuous;
+            Controls.Add(_bar);
+
+            _status.ForeColor = th.Text;
+            _status.Text = Status;          // 先填上，避免刚弹出时那 150ms 是空白
+            _status.SetBounds(S(20), S(112), S(540), S(22));
+            Controls.Add(_status);
+
+            _detail.ForeColor = th.Sub;
+            _detail.SetBounds(S(20), S(136), S(540), S(22));
+            Controls.Add(_detail);
+
+            _cancel.Text = "取消";
+            _cancel.SetBounds(S(444), S(190), S(116), S(34));
+            _cancel.FlatStyle = FlatStyle.Flat;
+            _cancel.FlatAppearance.BorderColor = th.Border;
+            _cancel.BackColor = th.Card;
+            _cancel.ForeColor = th.Text;
+            _cancel.Click += delegate
+            {
+                Cancelled = true;
+                _cancel.Enabled = false;
+                _status.Text = "正在取消…";
+                try { HttpWebRequest r = Current; if (r != null) r.Abort(); } catch { }
+            };
+            Controls.Add(_cancel);
+            CancelButton = _cancel;
+
+            _timer.Interval = 150;
+            _timer.Tick += delegate { RefreshUi(); };
+            _timer.Start();
+        }
+
+        public void UpdateProgress(long got, long total, double seconds)
+        {
+            long mb = 1048576;
+            if (total > 0) Percent = (int)(got * 1000 / total);
+            else { Percent = 0; Indeterminate = true; }
+
+            string d = (got / (double)mb).ToString("0.0") + " MB";
+            if (total > 0) d += " / " + (total / (double)mb).ToString("0.0") + " MB";
+
+            if (seconds > 0.3)
+            {
+                double spd = got / (double)mb / seconds;
+                d += "  ·  " + spd.ToString("0.0") + " MB/s";
+                if (total > got && spd > 0.05)
+                {
+                    double left = (total - got) / (double)mb / spd;
+                    d += "  ·  还剩 " + TimeText(left);
+                }
+            }
+            Detail = d;
+        }
+
+        static string TimeText(double sec)
+        {
+            if (sec < 1) return "不到 1 秒";
+            if (sec < 60) return ((int)sec) + " 秒";
+            return ((int)(sec / 60)) + " 分 " + ((int)(sec % 60)) + " 秒";
+        }
+
+        void RefreshUi()
+        {
+            try
+            {
+                if (_status.Text != Status) _status.Text = Status;
+                if (_detail.Text != Detail) _detail.Text = Detail;
+
+                ProgressBarStyle want = Indeterminate
+                    ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous;
+                if (_bar.Style != want) _bar.Style = want;
+
+                if (!Indeterminate)
+                {
+                    int p = Percent;
+                    if (p < 0) p = 0;
+                    if (p > 1000) p = 1000;
+                    if (_bar.Value != p) _bar.Value = p;
+                }
+            }
+            catch { }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Thread t = new Thread(Run);
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void Run()
+        {
+            string err;
+            bool ok = false;
+            try { ok = FfmpegInstaller.InstallCore(this, out err); }
+            catch (Exception ex) { err = "安装过程出错：" + ex.Message; ok = false; }
+
+            Status = ok ? "安装完成" : "安装失败";
+            Success = ok;
+            Error = ok ? "" : (err ?? "");
+
+            try { _timer.Stop(); } catch { }
+            if (ok)
+            {
+                // 成功时停一下让用户看到"安装完成"，再自动关
+                Thread.Sleep(700);
+            }
+            try { BeginInvoke((MethodInvoker)delegate { Close(); }); }
+            catch { }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            Cancelled = true;
+            try { HttpWebRequest r = Current; if (r != null) r.Abort(); } catch { }
+            try { _timer.Stop(); _timer.Dispose(); } catch { }
+            base.OnFormClosing(e);
         }
     }
 
