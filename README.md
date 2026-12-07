@@ -17,17 +17,17 @@
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| `DualPcLiveAssistant.exe` | 173 KB | 单文件主程序，**下这个就够**（当前版本 v1.1.0，含推流端设置） |
-| `DualPcLiveAssistant-v1.1.0.zip` | 135 KB | exe + 说明书 + LICENSE |
+| `DualPcLiveAssistant.exe` | 173 KB | 单文件主程序，**下这个就够**（当前版本 v1.2.0，含推流端设置） |
+| `DualPcLiveAssistant-v1.2.0.zip` | 135 KB | exe + 说明书 + LICENSE |
 | `UserManual-zh.txt` | 14 KB | 只有中文说明 |
 
 > 附件名用英文，是因为 GitHub 会剥掉附件名里的非 ASCII 字符，中文名传上去会变成 `default.exe`。
 
 **如果点下载没反应、或一直转圈**：GitHub 的文件下载走 `github.com` 与 `objects.githubusercontent.com` 两个域名，国内部分网络连不上。改用 API 通道，内容完全一样：
 
-- 主程序 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/846678229`
-- 完整包 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/846678289`
-- 说明书 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/846678366`
+- 主程序 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/846926358`
+- 完整包 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/846926430`
+- 说明书 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/846926503`
 
 浏览器直接打开这三个地址就会开始下载。已验证取到的字节与仓库 `dist/` 那份 exe 的 SHA256 完全一致。
 
