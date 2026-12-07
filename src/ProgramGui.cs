@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -73,6 +73,7 @@ namespace DoubaoLive
             // 启动时先解析一遍外部程序路径，扫到的会写进 settings.ini，方便直接打开看
             AppendLog("OBS 路径：" + (P.ObsExe.Length > 0 ? P.ObsExe : "未找到（点「程序路径」指定）"));
             AppendLog("直播伴侣路径：" + (P.MateExe.Length > 0 ? P.MateExe : "未找到（点「程序路径」指定）"));
+            AppendLog("ffmpeg：" + (File.Exists(P.Ffmpeg) ? P.Ffmpeg : "未找到（点「启动中继」会自动下载安装）"));
             _relay.Note("—— 双机直播助手已启动 ——");
             BuildTray();
             ApplyTheme();
@@ -446,12 +447,7 @@ namespace DoubaoLive
             if (i == 0)
             {
                 if (_relay.Running) { _relay.Stop(); Hint("中继已停止", "warn"); }
-                else
-                {
-                    string err;
-                    if (_relay.Start(out err)) Hint("中继已启动，正在监听 1935，等 A 推流", "ok");
-                    else Hint(err, "bad");
-                }
+                else StartRelayWithInstall();
             }
             else if (i == 1) StartObs();
             else if (i == 2) Copy(P.ServerUrl, "服务器地址已复制；串流密钥是 " + P.StreamKey);
@@ -468,6 +464,45 @@ namespace DoubaoLive
                 else Hint("中继本来就没在运行", "warn");
             }
             RefreshState();
+        }
+
+        // 启动中继。缺 ffmpeg 时不甩一句错误就完事，而是问用户要不要自动装，
+        // 装完当场接着启动，省得用户自己去官网翻下载页。
+        void StartRelayWithInstall()
+        {
+            string err;
+            if (_relay.Start(out err)) { Hint("中继已启动，正在监听 1935，等 A 推流", "ok"); return; }
+
+            // 不是缺 ffmpeg（比如端口被占），照原样报错
+            if (!FfmpegInstaller.Missing()) { Hint(err, "bad"); return; }
+
+            DialogResult r = MessageBox.Show(this,
+                "中继需要 ffmpeg（视频转发组件），但程序目录里没有：\r\n"
+                + "    bin\\ffmpeg.exe\r\n\r\n"
+                + "要现在自动下载安装吗？\r\n"
+                + "约 21 MB。只装到本程序自己的 bin 目录，不动系统其它地方，\r\n"
+                + "删掉程序文件夹就等于彻底卸载。",
+                "缺少 ffmpeg", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+
+            if (r != DialogResult.Yes)
+            {
+                Hint("没有 ffmpeg，中继起不来。想装的话再点一次「启动中继」，"
+                     + "或手动把 ffmpeg.exe 放进 bin 目录", "warn");
+                return;
+            }
+
+            string installErr;
+            if (!FfmpegInstaller.Install(this, out installErr))
+            {
+                Hint("ffmpeg 没装上，中继仍是停止状态", "bad");
+                MessageBox.Show(this, installErr, "安装 ffmpeg 失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            Hint("ffmpeg 装好了，接着启动中继…", "ok");
+            if (_relay.Start(out err)) Hint("中继已启动，正在监听 1935，等 A 推流", "ok");
+            else Hint(err, "bad");
         }
 
         void StartObs()
