@@ -52,6 +52,7 @@ namespace DoubaoLive
         // 恢复窗口期间要屏蔽 OnResize 里的「最小化就 Hide」逻辑，
         // 否则 Show() 那一瞬间若窗口还处于最小化态，会立刻被重新藏回去（表现为点了没反应）
         bool _restoring;
+        DateTime _hiddenTickAt = DateTime.MinValue;   // 托盘/最小化状态下的轻量刷新节流
 
         public MainForm()
         {
@@ -70,6 +71,16 @@ namespace DoubaoLive
             _uiTimer.Tick += delegate
             {
                 if (Theme.IsLight() != _wasLight) { _wasLight = Theme.IsLight(); ApplyTheme(); }
+                // 收进托盘/最小化时界面根本没人看，每秒刷新全部文本没有意义；
+                // 5 秒做一次轻量同步（只更新应答状态和中继标志），恢复窗口时再全量刷新
+                if (!Visible || WindowState == FormWindowState.Minimized)
+                {
+                    if ((DateTime.Now - _hiddenTickAt).TotalSeconds < 5) return;
+                    _hiddenTickAt = DateTime.Now;
+                    PeerBeacon.RelayRunning = _relay.Running;
+                    CheckPeer();
+                    return;
+                }
                 RefreshState();
             };
             _uiTimer.Start();
@@ -639,7 +650,8 @@ namespace DoubaoLive
                     (vcam ? "--startvirtualcam " : "") + "--minimize-to-tray --disable-shutdown-check");
                 si.WorkingDirectory = P.ObsDir;
                 si.UseShellExecute = false;
-                Process.Start(si);
+                Obs.BeginStartupWatch();   // 只在这 45 秒内轮询崩溃提示框，平时不碰 UIA
+                using (Process p0 = Process.Start(si)) { }   // 立即释放启动句柄
                 Hint(vcam
                     ? "OBS 正在启动（读本机 12346 这一路，自动开虚拟摄像头并最小化到托盘）"
                     : "OBS 正在启动（未开虚拟摄像头；直播伴侣请用「窗口采集」抓 VLC 窗口）", "ok");
@@ -798,18 +810,29 @@ namespace DoubaoLive
             return _relay.Start(out error);
         }
 
+        // 查一下 OBS 是否还在（用完立即释放进程句柄，别让句柄数只增不减）
+        bool AnyObs()
+        {
+            Process[] ps = Process.GetProcessesByName("obs64");
+            try { return ps.Length > 0; }
+            finally { foreach (Process x in ps) { try { x.Dispose(); } catch { } } }
+        }
+
         // 关 OBS 的频率很高（切模式、退出程序都走这里），统一先正常关、再兜底
         void CloseObsNow()
         {
             Process[] obs = Process.GetProcessesByName("obs64");
             if (obs.Length == 0) return;
             foreach (Process p in obs) { try { p.CloseMainWindow(); } catch { } }
+            foreach (Process p in obs) { try { p.Dispose(); } catch { } }
             for (int i = 0; i < 66; i++)
             {
-                if (Process.GetProcessesByName("obs64").Length == 0) return;
+                if (!AnyObs()) return;
                 Thread.Sleep(150);
             }
-            foreach (Process p in Process.GetProcessesByName("obs64")) { try { p.Kill(); } catch { } }
+            Process[] left = Process.GetProcessesByName("obs64");
+            foreach (Process p in left) { try { p.Kill(); } catch { } }
+            foreach (Process p in left) { try { p.Dispose(); } catch { } }
         }
 
         void OpenMate()
@@ -820,7 +843,7 @@ namespace DoubaoLive
                 ProcessStartInfo si = new ProcessStartInfo(P.MateExe);
                 si.WorkingDirectory = Path.GetDirectoryName(P.MateExe);
                 si.UseShellExecute = true;
-                Process.Start(si);
+                using (Process p0 = Process.Start(si)) { }
                 Hint("已打开伴侣：加「摄像头 = OBS Virtual Camera」和「扬声器」两个素材", "ok");
             }
             catch (Exception ex) { Hint("打开伴侣失败：" + ex.Message, "bad"); }
@@ -872,8 +895,8 @@ namespace DoubaoLive
         {
             try
             {
-                if (Directory.Exists(path)) Process.Start("explorer.exe", "\"" + path + "\"");
-                else if (File.Exists(path)) Process.Start("notepad.exe", "\"" + path + "\"");
+                if (Directory.Exists(path)) { using (Process p0 = Process.Start("explorer.exe", "\"" + path + "\"")) { } }
+                else if (File.Exists(path)) { using (Process p0 = Process.Start("notepad.exe", "\"" + path + "\"")) { } }
                 else Hint("路径不存在：" + path, "warn");
             }
             catch (Exception ex) { Hint("打开失败：" + ex.Message, "bad"); }
@@ -922,7 +945,21 @@ namespace DoubaoLive
 
         void AppendLog(string line)
         {
-            if (_log.TextLength > 200000) _log.Text = _log.Text.Substring(_log.TextLength - 120000);
+            // 超限时按「行」裁剪，保留最近 250 行。
+            // 以前用 Text.Substring 截 12 万字符，等于每次都复制一份大字符串再丢掉，
+            // 长时间运行会持续制造大对象，GC 堆被撑大后工作集就降不下来。
+            if (_log.TextLength > 120000)
+            {
+                string[] all = _log.Lines;
+                int keep = 250;
+                if (all.Length > keep)
+                {
+                    string[] tail = new string[keep];
+                    Array.Copy(all, all.Length - keep, tail, 0, keep);
+                    _log.Lines = tail;
+                }
+                else _log.Clear();
+            }
             _log.AppendText(line + "\r\n");
             try
             {
@@ -937,9 +974,22 @@ namespace DoubaoLive
             try
             {
                 if (!File.Exists(P.RelayLog)) return;
-                string[] lines = File.ReadAllLines(P.RelayLog, Encoding.UTF8);
-                int start = Math.Max(0, lines.Length - 50);
-                for (int i = start; i < lines.Length; i++) AppendLog(lines[i]);
+                // 日志文件可能正被中继的常开写入器占用，用共享方式读
+                string[] lines;
+                using (FileStream fs = new FileStream(P.RelayLog, FileMode.Open, FileAccess.Read,
+                           FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                {
+                    List<string> tmp = new List<string>();
+                    string l;
+                    while ((l = sr.ReadLine()) != null)
+                    {
+                        tmp.Add(l);
+                        if (tmp.Count > 50) tmp.RemoveAt(0);
+                    }
+                    lines = tmp.ToArray();
+                }
+                for (int i = 0; i < lines.Length; i++) AppendLog(lines[i]);
             }
             catch { }
         }
@@ -1273,9 +1323,10 @@ namespace DoubaoLive
         int KillStaleFfmpeg()
         {
             int n = 0;
+            Process[] all = Process.GetProcessesByName("ffmpeg");
             try
             {
-                foreach (Process p in Process.GetProcessesByName("ffmpeg"))
+                foreach (Process p in all)
                 {
                     try
                     {
@@ -1286,6 +1337,7 @@ namespace DoubaoLive
                 }
             }
             catch { }
+            finally { foreach (Process p in all) { try { p.Dispose(); } catch { } } }
             return n;
         }
 

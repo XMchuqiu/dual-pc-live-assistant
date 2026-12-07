@@ -808,18 +808,16 @@ namespace DoubaoLive
         {
             try
             {
-                foreach (Process p in Process.GetProcessesByName("obs64"))
-                {
-                    try { p.CloseMainWindow(); } catch { }
-                }
+                Process[] ps = Process.GetProcessesByName("obs64");
+                foreach (Process p in ps) { try { p.CloseMainWindow(); } catch { } }
+                foreach (Process p in ps) { try { p.Dispose(); } catch { } }
                 // OBS 有「确认退出」提示时会停在那儿，先给 6 秒正常退出；
                 // 再不退才强制结束（强制结束不会冲掉我们后面写的文件）
                 if (!WaitGone(6000))
                 {
-                    foreach (Process p in Process.GetProcessesByName("obs64"))
-                    {
-                        try { p.Kill(); } catch { }
-                    }
+                    Process[] left = Process.GetProcessesByName("obs64");
+                    foreach (Process p in left) { try { p.Kill(); } catch { } }
+                    foreach (Process p in left) { try { p.Dispose(); } catch { } }
                     WaitGone(4000);
                 }
                 if (!WaitGone(8000))
@@ -843,10 +841,18 @@ namespace DoubaoLive
             DateTime end = DateTime.Now.AddMilliseconds(ms);
             while (DateTime.Now < end)
             {
-                if (Process.GetProcessesByName("obs64").Length == 0) return true;
+                if (ObsGone()) return true;
                 System.Threading.Thread.Sleep(200);
             }
-            return Process.GetProcessesByName("obs64").Length == 0;
+            return ObsGone();
+        }
+
+        // 每次查完立即释放进程句柄，反复等待时不会累积句柄
+        bool ObsGone()
+        {
+            Process[] ps = Process.GetProcessesByName("obs64");
+            try { return ps.Length == 0; }
+            finally { foreach (Process p in ps) { try { p.Dispose(); } catch { } } }
         }
 
         bool Backup(out string dir)

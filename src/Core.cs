@@ -218,23 +218,42 @@ namespace DoubaoLive
             return "";
         }
 
-        public static string IniRead(string key)
+        // 配置缓存：界面每秒要读好几个键，以前每秒把 settings.ini 整读 5~6 遍，
+        // 持续产生垃圾对象和文件句柄抖动。文件没变就直接用上次解析好的表。
+        static Dictionary<string, string> _cfgMap;
+        static DateTime _cfgStamp;
+        static long _cfgLen;
+
+        static Dictionary<string, string> CfgMap()
         {
             try
             {
-                if (!File.Exists(SettingsIni)) return "";
+                FileInfo fi = new FileInfo(SettingsIni);
+                if (!fi.Exists) { _cfgMap = null; return null; }
+                if (_cfgMap != null && fi.LastWriteTimeUtc == _cfgStamp && fi.Length == _cfgLen) return _cfgMap;
+                Dictionary<string, string> m = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string raw in File.ReadAllLines(SettingsIni, Encoding.UTF8))
                 {
                     string line = raw.Trim();
                     if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
                     int i = line.IndexOf('=');
                     if (i <= 0) continue;
-                    if (line.Substring(0, i).Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
-                        return line.Substring(i + 1).Trim();
+                    m[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim();
                 }
+                _cfgMap = m; _cfgStamp = fi.LastWriteTimeUtc; _cfgLen = fi.Length;
+                return _cfgMap;
             }
-            catch { }
-            return "";
+            catch { return _cfgMap; }
+        }
+
+        public static void InvalidateConfig() { _cfgMap = null; }
+
+        public static string IniRead(string key)
+        {
+            Dictionary<string, string> m = CfgMap();
+            if (m == null) return "";
+            string v;
+            return m.TryGetValue(key, out v) ? v : "";
         }
 
         public static void IniWrite(string key, string val)
@@ -265,6 +284,7 @@ namespace DoubaoLive
                 }
                 if (!done) lines.Add(key + " = " + val);
                 File.WriteAllLines(SettingsIni, lines.ToArray(), Encoding.UTF8);
+                _cfgMap = null;   // 写完让下一次读取重新解析
             }
             catch { }
         }
@@ -308,8 +328,15 @@ namespace DoubaoLive
         // 界面「复制地址」按当前传输方式给对应的一串
         public static string PushServerUrl { get { return SrtMode ? SrtServerUrl : ServerUrl; } }
 
+        // 网卡枚举每次都会新建一堆对象，界面每秒要显示一次本机 IP，
+        // 30 秒缓存一次就够（换网/重连时最多晚 30 秒显示新地址）
+        static DateTime _ipAt = DateTime.MinValue;
+        static string _ipVal;
+
         public static string LocalIp()
         {
+            if (_ipVal != null && (DateTime.Now - _ipAt).TotalSeconds < 30) return _ipVal;
+            string found = "0.0.0.0";
             try
             {
                 foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -321,13 +348,16 @@ namespace DoubaoLive
                         if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
                         {
                             string s = ua.Address.ToString();
-                            if (!s.StartsWith("127.") && !s.StartsWith("169.254.")) return s;
+                            if (!s.StartsWith("127.") && !s.StartsWith("169.254.")) { found = s; break; }
                         }
                     }
+                    if (found != "0.0.0.0") break;
                 }
             }
             catch { }
-            return "0.0.0.0";
+            _ipVal = found;
+            _ipAt = DateTime.Now;
+            return _ipVal;
         }
 
         public static bool PortListening(int port)
@@ -396,21 +426,35 @@ namespace DoubaoLive
             catch { return false; }
         }
 
+        // 界面每秒要判断一次「有没有平台推流地址」，push_url.txt 基本不变，按修改时间缓存
+        static DateTime _pushAt = DateTime.MinValue;
+        static long _pushLen = -1;
+        static string _pushVal = "";
+
         public static string ReadPushUrl()
         {
             try
             {
-                if (!File.Exists(PushUrlFile)) return "";
+                FileInfo fi = new FileInfo(PushUrlFile);
+                if (!fi.Exists) { _pushVal = ""; _pushAt = DateTime.MinValue; _pushLen = -1; return ""; }
+                if (_pushAt != DateTime.MinValue && fi.LastWriteTimeUtc == _pushAt && fi.Length == _pushLen)
+                    return _pushVal;
+                string url = "";
                 foreach (string raw in File.ReadAllLines(PushUrlFile))
                 {
                     string line = raw.Trim();
                     if (line.Length == 0) continue;
                     if (line.StartsWith("#")) continue;
-                    return line;
+                    url = line;
+                    break;
                 }
+                _pushVal = url;
+                _pushAt = fi.LastWriteTimeUtc;
+                _pushLen = fi.Length;
+                return url;
             }
             catch { }
-            return "";
+            return _pushVal;
         }
 
         public static void WritePushUrl(string url)
@@ -422,6 +466,7 @@ namespace DoubaoLive
                 sb.AppendLine("# 以 # 开头是注释；粘贴时不要带引号、不要留空格。");
                 if (!string.IsNullOrEmpty(url)) sb.AppendLine(url.Trim());
                 File.WriteAllText(PushUrlFile, sb.ToString(), new UTF8Encoding(true));
+                _pushAt = DateTime.MinValue; _pushLen = -1; _pushVal = "";   // 下次读取重新解析
             }
             catch { }
         }
@@ -561,16 +606,48 @@ namespace DoubaoLive
         static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
 
         static DateTime _healAt = DateTime.MinValue;
-        // 界面每秒刷一次状态，顺手每 2 秒看一次有没有卡在崩溃提示框上，有就点掉
+        static DateTime _watchUntil = DateTime.MinValue;
+
+        // 崩溃提示框只在 OBS 刚启动那几十秒可能出现。
+        // 以前是「只要 OBS 在跑就每 2 秒用 UI Automation 把全桌面窗口扫一遍」，
+        // 这种轮询会不断创建 UIA/COM 对象，长时间挂着就是内存缓慢上涨的来源之一。
+        // 现在改成：点「启动 OBS」后开一个 45 秒的观察窗，窗口外完全不碰 UIA。
+        public static void BeginStartupWatch() { _watchUntil = DateTime.Now.AddSeconds(45); }
+
         public static void AutoHeal()
         {
+            if (DateTime.Now > _watchUntil) return;
             if ((DateTime.Now - _healAt).TotalSeconds < 2) return;
             _healAt = DateTime.Now;
             DismissCrashDialog();
         }
 
+        // 先用 EnumWindows 看标题（几十微秒），确实有「崩溃 / Crashed」窗口才走 UIA 找按钮
+        static bool CrashDialogPresent()
+        {
+            bool found = false;
+            try
+            {
+                EnumWindows(delegate (IntPtr h, IntPtr l)
+                {
+                    StringBuilder sb = new StringBuilder(256);
+                    if (GetWindowText(h, sb, sb.Capacity) > 0)
+                    {
+                        string t = sb.ToString();
+                        if (t.IndexOf("崩溃", StringComparison.Ordinal) >= 0
+                            || t.IndexOf("Crashed", StringComparison.OrdinalIgnoreCase) >= 0)
+                        { found = true; return false; }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
+
         public static bool DismissCrashDialog()
         {
+            if (!CrashDialogPresent()) return false;
             bool clicked = false;
             try
             {
@@ -614,17 +691,33 @@ namespace DoubaoLive
 
         public static bool Running()
         {
-            if ((DateTime.Now - _procAt).TotalMilliseconds < 1200) return _procVal;
+            if ((DateTime.Now - _procAt).TotalMilliseconds < 2000) return _procVal;
             _procAt = DateTime.Now;
-            try { _procVal = Process.GetProcessesByName("obs64").Length > 0; }
+            Process[] ps = null;
+            try
+            {
+                ps = Process.GetProcessesByName("obs64");
+                _procVal = ps.Length > 0;
+            }
             catch { _procVal = false; }
+            finally
+            {
+                // GetProcessesByName 返回的 Process 对象各自带一个进程句柄，
+                // 不释放就每秒漏一个，句柄数会一直往上爬（以前就是 570 多个只增不减）
+                if (ps != null)
+                    foreach (Process x in ps) { try { x.Dispose(); } catch { } }
+            }
             return _procVal;
         }
 
+        static string _vcFile;
+        static long _vcLen = -1;
+        static DateTime _vcScanAt = DateTime.MinValue;
+
         public static bool VirtualCamOn()
         {
-            // 一秒一刷的情况下不要每次都整读日志，1.5 秒缓存
-            if ((DateTime.Now - _vcAt).TotalMilliseconds < 1500) return _vcVal;
+            // 界面一秒刷一次；1.2 秒内直接复用，减少日志文件反复打开
+            if ((DateTime.Now - _vcAt).TotalMilliseconds < 1200) return _vcVal;
             _vcAt = DateTime.Now;
             try
             {
@@ -636,20 +729,36 @@ namespace DoubaoLive
                     if (latest == null || f.LastWriteTimeUtc > latest.LastWriteTimeUtc) latest = f;
                 if (latest == null) { _vcVal = false; return false; }
 
-                int start = -1, stop = -1, i = 0;
+                // 日志没写新内容就沿用上次判断（OBS 一场直播的日志可能几百 KB，
+                // 以前每 1.5 秒整读一遍，是纯粹的重复分配）
+                if (_vcFile == latest.FullName && _vcLen == latest.Length) return _vcVal;
+                // 日志随时在长（OBS 每隔几秒写一行），别一变化就重读；最多 3 秒读一次尾部
+                if ((DateTime.Now - _vcScanAt).TotalSeconds < 3) return _vcVal;
+                _vcScanAt = DateTime.Now;
+                _vcFile = latest.FullName;
+                _vcLen = latest.Length;
+
+                // 只从最后 128 KB 开始按行扫：Virtual Camera Start / End 都是追加在末尾的事件。
+                // 注意必须逐行读，不能 ReadToEnd 拼成一个大字符串——128 KB 的字符串会直接进
+                // 大对象堆（LOH），几秒一次就是持续的堆膨胀，之前正是这么又涨起来的。
+                const int tailBytes = 128 * 1024;
+                int lastStart = -1, lastEnd = -1, n = 0;
                 using (FileStream fs = new FileStream(latest.FullName, FileMode.Open, FileAccess.Read,
                            FileShare.ReadWrite | FileShare.Delete))
-                using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
                 {
-                    string line;
-                    while ((line = sr.ReadLine()) != null)
+                    if (fs.Length > tailBytes) fs.Seek(fs.Length - tailBytes, SeekOrigin.Begin);
+                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
                     {
-                        if (line.IndexOf("Virtual Camera Start", StringComparison.OrdinalIgnoreCase) >= 0) start = i;
-                        if (line.IndexOf("Virtual Camera End", StringComparison.OrdinalIgnoreCase) >= 0) stop = i;
-                        i++;
+                        string line;
+                        while ((line = sr.ReadLine()) != null)
+                        {
+                            if (line.IndexOf("Virtual Camera Start", StringComparison.OrdinalIgnoreCase) >= 0) lastStart = n;
+                            if (line.IndexOf("Virtual Camera End", StringComparison.OrdinalIgnoreCase) >= 0) lastEnd = n;
+                            n++;
+                        }
                     }
                 }
-                _vcVal = start >= 0 && start > stop;
+                _vcVal = lastStart >= 0 && lastStart > lastEnd;
                 return _vcVal;
             }
             catch { return _vcVal; }
@@ -720,6 +829,15 @@ namespace DoubaoLive
                     text = text.Replace("\"restart_on_activate\": false", "\"restart_on_activate\": true");
                     changed = true;
                 }
+                // 媒体源必须关掉硬件解码：B 机（Ultra5 + Arc 核显）开着硬解时，
+                // OBS 私有内存会以约 3.6 MB/分钟一直涨（1 小时 200 MB 以上，全程不断流也会涨）；
+                // 改成软件解码后内存稳定在 400 MB 左右不再上涨，CPU 只占单核 38%（整机约 2%），
+                // 1080p60 这一档完全够用。
+                if (text.IndexOf("\"hw_decode\": true", StringComparison.Ordinal) >= 0)
+                {
+                    text = text.Replace("\"hw_decode\": true", "\"hw_decode\": false");
+                    changed = true;
+                }
                 if (changed) File.WriteAllText(p, text, new UTF8Encoding(false));
                 return true;
             }
@@ -766,15 +884,47 @@ namespace DoubaoLive
             }
         }
 
+        // 日志常开一个写入器：以前每来一行（ffmpeg 每秒一行统计）就打开/关闭一次文件，
+        // 句柄和缓冲区每秒抖动一次。轮转到 16 MB 时关掉重开。
+        FileStream _logFs;
+        StreamWriter _logSw;
+        readonly object _logLock = new object();
+
+        void OpenLog()
+        {
+            Directory.CreateDirectory(P.LogDir);
+            _logFs = new FileStream(P.RelayLog, FileMode.Append, FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete);
+            _logSw = new StreamWriter(_logFs, new UTF8Encoding(false));
+            _logSw.AutoFlush = true;
+        }
+
+        void CloseLog()
+        {
+            try { if (_logSw != null) _logSw.Flush(); } catch { }
+            try { if (_logSw != null) _logSw.Dispose(); } catch { }
+            _logSw = null;
+            _logFs = null;
+        }
+
         void Emit(string text, bool stamp)
         {
             string line = stamp ? ("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + text) : text;
-            try
+            lock (_logLock)
             {
-                Directory.CreateDirectory(P.LogDir);
-                File.AppendAllText(P.RelayLog, line + Environment.NewLine, new UTF8Encoding(false));
+                try
+                {
+                    if (_logSw == null) OpenLog();
+                    else if (_logFs.Length > 16L * 1024L * 1024L)
+                    {
+                        CloseLog();
+                        RollLogIfBig();
+                        OpenLog();
+                    }
+                    _logSw.WriteLine(line);
+                }
+                catch { try { CloseLog(); } catch { } }
             }
-            catch { }
             Action<string> h = LogLine;
             if (h != null) { try { h(line); } catch { } }
         }
@@ -1095,6 +1245,8 @@ namespace DoubaoLive
                 Thread.Sleep(200);
             }
             Emit("已手动停止中继", true);
+            // 停掉后把日志写入器关掉：下次启动要做 16 MB 轮转，文件被自己占着会挪不动
+            lock (_logLock) { CloseLog(); }
         }
 
         public string CleanupRec()
