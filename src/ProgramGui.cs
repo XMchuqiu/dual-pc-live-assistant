@@ -689,13 +689,23 @@ namespace DoubaoLive
             {
                 string err = "";
                 if (RestartRelay(out err))
-                    Hint(srt ? "已切到 SRT：中继改听 9000，A 端 OBS 用「自定义」填 SRT 地址"
-                             : "已切回 RTMP：中继改听 1935", "ok");
+                    HintAfterSwitch(srt);
                 else Hint("中继重启失败：" + err, "bad");
             }
-            else Hint(srt ? "已切到 SRT：下次启动中继会监听 9000"
-                          : "已切回 RTMP：下次启动中继会监听 1935", "ok");
+            else HintAfterSwitch(srt);
             RefreshState();
+        }
+
+        // 切完把新地址直接塞进剪贴板：去 A 机 OBS 贴一下就能接上，不用再回 B 机点「复制地址」
+        void HintAfterSwitch(bool srt)
+        {
+            string addr = srt ? P.SrtServerUrl : P.ServerUrl;
+            string msg = srt
+                ? ("已切到 SRT：中继监听 9000。服务器地址已复制：" + addr + "（串流密钥留空）")
+                : ("已切回原方案 RTMP：中继监听 1935。服务器地址已复制：" + addr + "（串流密钥 " + P.StreamKey + "）");
+            try { Clipboard.SetText(addr); msg += "；粘贴到 A 端 OBS 即可"; }
+            catch { }
+            Hint(msg, "ok");
         }
 
         // 中继的 12346 输出是启动参数决定的，OBS 的媒体源是启动时读场景文件决定的。
