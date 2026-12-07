@@ -36,6 +36,7 @@ namespace DoubaoLive
         Button _btnSender;   // 顶栏入口：推流端设置（改本机 OBS 的推流参数）
         CheckBox _chkVcam;   // 第 2 步里的开关：是否启用虚拟摄像头画面
         bool _obsPending;    // 已点「启动 OBS」但 A 还没推流，等画面到了自动拉起
+        bool _vcamSyncing;   // 程序自己改勾选状态时的重入保护
         Process _monitorProc;
         string _monitorPath;
 
@@ -625,29 +626,100 @@ namespace DoubaoLive
 
         // 勾/取消第 2 步的虚拟摄像头开关。开关本身只写配置，真正生效要重启中继和 OBS：
         // 中继的 12346 输出是启动参数决定的，OBS 的媒体源是启动时读场景文件决定的。
+        // 所以切换开关要真的切链路：关掉就把中继重启成单路、把 OBS 收掉；打开就加回 12346。
         void OnVcamToggle(bool on)
         {
-            P.VirtualCamEnabled = on;
-            if (on)
+            if (_vcamSyncing) return;
+            if (P.VirtualCamEnabled == on) { RefreshState(); return; }
+
+            // 直播中切换会中断伴侣的取画面来源，先问清楚
+            if (_relay.Streaming)
             {
-                if (!Obs.Running())
+                DialogResult r = MessageBox.Show(this,
+                    (on
+                        ? "启用虚拟摄像头要重启中继（加回 12346 那一路），A 机正在推的流会断一下，OBS 一般会自动重连。\r\n\r\n"
+                          + "直播伴侣的素材也要改成「摄像头 = OBS Virtual Camera」。\r\n\r\n继续吗？"
+                        : "关闭虚拟摄像头会立即：\r\n"
+                          + "· 停掉中继的 12346 那一路（中继重启，A 的推流会断一下，OBS 通常自动重连）\r\n"
+                          + "· 关闭 OBS，释放虚拟摄像机和 1080p60 解码的 CPU/GPU 占用\r\n"
+                          + "· 直播伴侣需要改成「窗口采集」抓播放器窗口，否则画面会黑\r\n\r\n继续吗？"),
+                    "切换取画面方式", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (r != DialogResult.Yes)
                 {
-                    string sceneErr;
-                    if (!Obs.PointSceneToVirtualCam(out sceneErr))
-                        Hint("OBS 场景文件改写失败：" + sceneErr, "warn");
-                    else Hint("已启用虚拟摄像头。点「启动中继」再点「启动 OBS」即可出画面", "ok");
+                    _vcamSyncing = true;
+                    if (_chkVcam != null) _chkVcam.Checked = P.VirtualCamEnabled;
+                    _vcamSyncing = false;
+                    RefreshState();
+                    return;
                 }
-                else Hint("已启用虚拟摄像头。先关闭 OBS，再点「启动中继」「启动 OBS」让它读 12346 这一路", "warn");
-                if (_relay.Running)
-                    Hint("中继还在用旧参数跑（没发 12346）：点一次「启动中继」停掉再启动才生效", "warn");
             }
-            else
+
+            P.VirtualCamEnabled = on;
+            ApplyVcamMode(on);
+        }
+
+        void ApplyVcamMode(bool on)
+        {
+            string err = "";
+            if (!on)
             {
-                Hint("已关闭虚拟摄像头。直播伴侣改用「窗口采集」抓 VLC 窗口；中继重启后就不再发 12346", "ok");
+                // 先收 OBS（虚拟摄像机停掉，12346 的解码/渲染一起释放），再把中继改回单路
+                bool hadObs = Obs.Running();
+                CloseObsNow();
                 if (_relay.Running)
-                    Hint("中继还在发 12346，重启中继后停止；这不影响 VLC 监看和伴侣开播", "sub");
+                {
+                    if (RestartRelay(out err))
+                        Hint("已切到窗口采集模式：中继改回单路（只发 12345）"
+                             + (hadObs ? "，OBS 已关闭" : "") + "；伴侣请用「窗口采集」抓播放器", "ok");
+                    else Hint("中继重启失败：" + err, "bad");
+                }
+                else Hint("已切到窗口采集模式：下次启动中继只发 12345 一路"
+                         + (hadObs ? "，OBS 已关闭" : ""), "ok");
+                RefreshState();
+                return;
             }
+
+            // 启用：先保证场景源对，再把中继加回 12346，最后按需拉 OBS
+            if (!Obs.Running())
+            {
+                string sceneErr;
+                if (!Obs.PointSceneToVirtualCam(out sceneErr))
+                    Hint("OBS 场景文件改写失败：" + sceneErr, "warn");
+            }
+            else Hint("OBS 已在运行，要先关掉它再启动，虚拟摄像机才会按新链路工作", "warn");
+
+            if (_relay.Running)
+            {
+                if (!RestartRelay(out err)) { Hint("中继重启失败：" + err, "bad"); RefreshState(); return; }
+            }
+
+            if (Obs.Running()) { RefreshState(); return; }
+            if (_relay.Streaming) { LaunchObs(true); RefreshState(); return; }
+
+            _obsPending = true;
+            Hint("已启用虚拟摄像头：中继已加回 12346，等 A 画面到了会自动启动 OBS", "ok");
             RefreshState();
+        }
+
+        bool RestartRelay(out string error)
+        {
+            _relay.Stop();          // 内部会等到 1935 真正释放
+            Thread.Sleep(300);
+            return _relay.Start(out error);
+        }
+
+        // 关 OBS 的频率很高（切模式、退出程序都走这里），统一先正常关、再兜底
+        void CloseObsNow()
+        {
+            Process[] obs = Process.GetProcessesByName("obs64");
+            if (obs.Length == 0) return;
+            foreach (Process p in obs) { try { p.CloseMainWindow(); } catch { } }
+            for (int i = 0; i < 66; i++)
+            {
+                if (Process.GetProcessesByName("obs64").Length == 0) return;
+                Thread.Sleep(150);
+            }
+            foreach (Process p in Process.GetProcessesByName("obs64")) { try { p.Kill(); } catch { } }
         }
 
         void OpenMate()
@@ -1045,23 +1117,7 @@ namespace DoubaoLive
             try { if (_relay.Running) _relay.Stop(); } catch { }
 
             // OBS 占内存最大，退出时一并收掉，避免 B 端越跑越卡
-            try
-            {
-                Process[] obs = Process.GetProcessesByName("obs64");
-                if (obs.Length > 0)
-                {
-                    foreach (Process p in obs) { try { p.CloseMainWindow(); } catch { } }
-                    // 等够 10 秒再强杀：OBS 开着虚拟摄像头时收尾慢，提前杀掉会留下
-                    // 「未正确关闭」标记，下次启动被提示框卡住，虚拟摄像头只出占位图
-                    for (int i = 0; i < 66; i++)
-                    {
-                        if (Process.GetProcessesByName("obs64").Length == 0) break;
-                        Thread.Sleep(150);
-                    }
-                    foreach (Process p in Process.GetProcessesByName("obs64")) { try { p.Kill(); } catch { } }
-                }
-            }
-            catch { }
+            try { CloseObsNow(); } catch { }
 
             KillStaleFfmpeg();
 
