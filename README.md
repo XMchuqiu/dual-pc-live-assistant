@@ -17,17 +17,17 @@
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| `DualPcLiveAssistant.exe` | 173 KB | 单文件主程序，**下这个就够**（当前版本 v1.2.0，含推流端设置） |
-| `DualPcLiveAssistant-v1.2.0.zip` | 135 KB | exe + 说明书 + LICENSE |
-| `UserManual-zh.txt` | 14 KB | 只有中文说明 |
+| `DualPcLiveAssistant.exe` | 179 KB | 单文件主程序，**下这个就够**（当前版本 v1.2.1，含虚拟摄像头开关与黑屏修复） |
+| `DualPcLiveAssistant-v1.2.1.zip` | 139 KB | exe + 说明书 + LICENSE |
+| `UserManual-zh.txt` | 16 KB | 只有中文说明 |
 
 > 附件名用英文，是因为 GitHub 会剥掉附件名里的非 ASCII 字符，中文名传上去会变成 `default.exe`。
 
 **如果点下载没反应、或一直转圈**：GitHub 的文件下载走 `github.com` 与 `objects.githubusercontent.com` 两个域名，国内部分网络连不上。改用 API 通道，内容完全一样：
 
-- 主程序 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/846926358`
-- 完整包 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/846926430`
-- 说明书 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/846926503`
+- 主程序 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847095926`
+- 完整包 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847095984`
+- 说明书 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847096029`
 
 浏览器直接打开这三个地址就会开始下载。已验证取到的字节与仓库 `dist/` 那份 exe 的 SHA256 完全一致。
 
@@ -56,6 +56,7 @@
 - **A 机**只干一件事：用显卡硬件编码器（NVENC）把画面编码一次，推出去。它算力强，但绝不做二次编码。
 - **B 机**只做 `-c copy` 的**零转码中继**：收流、落盘录像、再往本机回环发一份给播放器。全程不解码不编码，CPU 占用极低。
 - **平台侧**用直播伴侣抓 VLC 窗口（或 OBS 虚拟摄像头）推出去。
+  勾选虚拟摄像头时，B 机回环会**再多发一路 `udp://127.0.0.1:12346`** 专供 OBS 媒体源；两路都只在本机，不往外发。
 
 这样做的收益：编码只发生一次，画质无损；A 机压力小、可以安心打游戏；B 机只是搬运工，轻薄本也扛得住。
 
@@ -66,7 +67,8 @@
 | 启动/停止中继 | 拉起 ffmpeg，监听 1935 端口，收流 + 录像 + 本机回环三件事一次做完 |
 | 本地录像 | `rec/relay_<时间戳>.flv`，总量上限 10 GB，超了自动删最旧，正在写的那个绝不删 |
 | 本机监看 | 一键调起播放器看 `udp://@:12345`，画面和声音都有；播放器可选（内置 VLC / 本机已装的其它播放器） |
-| OBS 联动 | 一键启动 OBS 并自动开虚拟摄像头、最小化到托盘 |
+| OBS 联动 | 一键启动 OBS 并自动开虚拟摄像头、最小化到托盘；A 还没推流时会等画面到位再拉起 |
+| 虚拟摄像头开关 | 第 2 步里可勾选是否启用虚拟摄像头：勾上＝伴侣用 OBS Virtual Camera，取消＝伴侣用窗口捕获抓播放器 |
 | 直播伴侣联动 | 一键启动直播伴侣 |
 | 平台地址 | 可选填虎牙/斗鱼/B 站等直推地址；留空则只做本地录像 |
 | 状态总览 | 实时显示中继时长/帧率/码率、A 端是否连上、OBS 状态、录像占用、本机 IP |
@@ -84,7 +86,7 @@
 - 目录内需要 `bin\ffmpeg.exe`（中继核心）。**没有的话程序会自己下载安装**，见下方「ffmpeg 自动安装」
 - 监看需要播放器（`player\vlc\` 内置一份，或本机已有的任意播放器）
 
-程序本体约 173 KB，图标已内嵌 7 种尺寸。
+程序本体约 179 KB，图标已内嵌 7 种尺寸。
 
 ### 推流端设置（不用进 OBS 翻菜单）
 
@@ -129,8 +131,10 @@
 
 1. 双击 `双机直播助手.exe`
 2. 点「启动中继」——出现「运行中…等待画面」即成功
-3. 点「启动监看画面」——播放器打开 `udp://@:12345`，能看到 A 的画面和声音
-4. 点「打开伴侣」，在直播伴侣里用**窗口捕获**选中这个播放器窗口；音频源选「扬声器」
+3. 想两种取画面方式二选一：
+   - 勾着第 2 步的「启用虚拟摄像头」→ 点「启动 OBS」→ 点「打开伴侣」，摄像头素材选 **OBS Virtual Camera**
+   - 取消勾选 → 点「启动监看画面」→ 点「打开伴侣」，用**窗口捕获**选中播放器窗口
+   两种情况音频源都选「扬声器」
 
 ### A 机（发送端 / 游戏机）
 
@@ -181,6 +185,8 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
   /out:双机直播助手.exe ^
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll ^
   /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
+  /r:%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF\UIAutomationClient.dll ^
+  /r:%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF\UIAutomationTypes.dll ^
   src\*.cs
 ```
 
@@ -222,6 +228,15 @@ OBS 退出时会把内存里的设置写回 `basic.ini` / `streamEncoder.json`�
 **10. OBS 的配置方案名必须和文件夹名一致。**
 `basic.ini` 的 `[General] Name` 与 profile 文件夹名不一致时，OBS 会另建一个方案（实测会生成 `xxx2` 目录），用户会以为“改了没生效”。所以面板会读 `user.ini` 的 `[Basic] Profile` 拿到当前方案，选中的不是它时在状态区提示。
 
+**11. 虚拟摄像头要用，必须同时满足三条，缺一条就是黑屏。**
+- 媒体源不能读 `rtmp://本机:1935/live`：1935 是 `ffmpeg -listen 1` 的单次接受端，A 机推流占着它，本机 OBS 再连只会把自己/把 A 顶掉。
+- 也不能读 `udp://@:12345`：那一路被 VLC 独占。
+- 要读**给 OBS 的独立一路** `udp://0.0.0.0:12346`。注意必须写 `0.0.0.0`，写 `@` 在 OBS 里会绑到 IPv6（netstat 显示 `:::12346`），收不到发往 `127.0.0.1` 的 IPv4 回环包，照样全黑。实测同一时刻绑 `0.0.0.0` 能收到 1316 字节/包，绑 `@` 一个包都收不到。
+- 媒体源是 UDP 监听：**没有数据时打开会探测超时后自己停掉，之后来流也不会自愈**。所以程序在 A 未推流时不会拉起 OBS，而是等画面到了再启动；强行启动就会一直占位图。改完场景还必须让 OBS 重启一次，否则读到的是旧场景。
+
+**12. OBS 崩溃提示框要靠 UI Automation 点。**
+上次 OBS 被强杀，下次启动会弹「检测到 OBS Studio 崩溃，是否以安全模式运行」，卡在框里场景不加载、虚拟摄像头只出 OBS 占位图。OBS 是 Qt 界面，按钮不是原生 HWND，`BM_CLICK` 点不动，必须走 `UIAutomation` 的 `InvokePattern`。程序退出时也改成先 `CloseMainWindow` 并等最多 10 秒，尽量不留崩溃标记。
+
 ## 已知限制
 
 - 局域网其它设备无法直接监看（原因见上，是性能取舍）
@@ -232,6 +247,13 @@ OBS 退出时会把内存里的设置写回 `basic.ini` / `streamEncoder.json`�
 - 推流端设置改的是本机 OBS，A 端机器上也要运行本程序；不改场景源
 - 仓库不含 `bin\ffmpeg.exe` 与 `player\vlc\`（体积原因）。前者程序可自动下载安装；后者装个系统 VLC 即可，程序会自动识别
 - 成品 exe 在 `dist\` 目录，可直接下载运行；也可用 `build.bat` 自行编译
+
+## 更新记录
+
+- **v1.2.1**（2026-12）虚拟摄像头开关 + 黑屏修复：第 2 步可勾选是否启用；中继按开关多发/少发一路本机 12346；OBS 媒体源自动改到 `udp://0.0.0.0:12346`；A 未推流时等画面到位再拉起 OBS；自动点掉 OBS 崩溃提示框；退出时给 OBS 10 秒正常收尾。
+- **v1.2.0** 命名统一：程序名去掉方案后缀，标题栏、副标题、说明书、截图一并改齐。
+- **v1.1.0** 推流端设置：在程序内直接改本机 OBS 的服务器、密钥、分辨率帧率、编码器、码率、音频。
+- **v1.0.0** 首个可用版本：一键中继、本机监看、托盘、10 GB 录像限量、ffmpeg 自动安装。
 
 ## License
 
