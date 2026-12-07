@@ -25,9 +25,9 @@
 
 **如果点下载没反应、或一直转圈**：GitHub 的文件下载走 `github.com` 与 `objects.githubusercontent.com` 两个域名，国内部分网络连不上。改用 API 通道，内容完全一样：
 
-- 主程序 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847314839`
-- 完整包 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847314940`
-- 说明书 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847315005`
+- 主程序 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847538605`
+- 完整包 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847538707`
+- 说明书 `https://api.github.com/repos/XMchuqiu/dual-pc-live-assistant/releases/assets/847538801`
 
 浏览器直接打开这三个地址就会开始下载。已验证取到的字节与仓库 `dist/` 那份 exe 的 SHA256 完全一致。
 
