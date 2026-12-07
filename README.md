@@ -158,8 +158,8 @@ A 端断开后 ffmpeg 会退出，程序 3 秒后自动重启并重新监听 193
 - 依赖 .NET Framework 4.x（Win10/11 自带）
 - 录像为 FLV 封装，尾部在异常断电时可能损坏几秒
 - 界面为固定尺寸，不支持自由缩放
-- 仓库不含 `bin\ffmpeg.exe`、`player\vlc\` 与 `src\app.ico`（体积原因），需自行补齐
-- 仓库不含编译好的 exe，拉到源码后用 build.bat 一键生成
+- 仓库不含 `bin\ffmpeg.exe` 与 `player\vlc\`（105MB + 180MB，体积原因），需自行补齐
+- 成品 exe 在 `dist\` 目录，可直接下载运行；也可用 `build.bat` 自行编译
 
 ## License
 
