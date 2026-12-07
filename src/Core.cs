@@ -299,6 +299,14 @@ namespace DoubaoLive
         public static string HostName { get { return Environment.MachineName; } }
         public static string ServerUrl { get { return "rtmp://" + HostName + ":1935/live"; } }
 
+        // SRT 监听口：和 RTMP 的 1935 并列，两种传输方式同一时间只用一种
+        public const int SrtPort = 9000;
+        // A 端 OBS 的「服务器」就是这一整串，串流密钥留空
+        public static string SrtServerUrl { get { return "srt://" + HostName + ":" + SrtPort + "?mode=caller&latency=" + SrtLatencyMs; } }
+        public static string SrtServerUrlIp() { return "srt://" + LocalIp() + ":" + SrtPort + "?mode=caller&latency=" + SrtLatencyMs; }
+        // 界面「复制地址」按当前传输方式给对应的一串
+        public static string PushServerUrl { get { return SrtMode ? SrtServerUrl : ServerUrl; } }
+
         public static string LocalIp()
         {
             try
@@ -330,6 +338,61 @@ namespace DoubaoLive
             }
             catch { }
             return false;
+        }
+
+        // 传输方式：rtmp = A 机推 RTMP 到 1935（默认）；srt = A 机推 SRT 到 9000（抗丢包、可调延迟）
+        public static string Transport
+        {
+            get
+            {
+                string v = IniRead("Transport");
+                if (string.IsNullOrEmpty(v)) return "rtmp";
+                v = v.Trim().ToLowerInvariant();
+                return v == "srt" ? "srt" : "rtmp";
+            }
+            set { IniWrite("Transport", value == "srt" ? "srt" : "rtmp"); }
+        }
+
+        public static bool SrtMode { get { return Transport == "srt"; } }
+
+        // SRT 缓冲延迟（毫秒）。太小遇到抖动就花屏，太大直播延迟高。200 ms 是直播常见折中
+        public static int SrtLatencyMs
+        {
+            get
+            {
+                int v = 0;
+                if (int.TryParse(IniRead("SrtLatency"), out v) && v >= 20 && v <= 4000) return v;
+                return 200;
+            }
+            set { IniWrite("SrtLatency", value.ToString()); }
+        }
+
+        // 平台直推的本地喂流口：中继只负责把流丢到这个回环口，真正的平台推流由独立进程去做，
+        // 这样平台侧上传慢、断线重连都不会反压中继（否则录像、监看一起掉帧）
+        public const int PushFeedPort = 12347;
+
+        // 端口空闲检测（TCP/UDP 都适用）：能绑上就是空闲
+        public static bool PortFree(int port, bool udp)
+        {
+            try
+            {
+                if (udp)
+                {
+                    using (System.Net.Sockets.UdpClient u = new System.Net.Sockets.UdpClient())
+                    {
+                        u.Client.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.ReuseAddress, false);
+                        u.Client.Bind(new IPEndPoint(IPAddress.Any, port));
+                    }
+                }
+                else
+                {
+                    System.Net.Sockets.TcpListener t = new System.Net.Sockets.TcpListener(IPAddress.Any, port);
+                    t.Start();
+                    t.Stop();
+                }
+                return true;
+            }
+            catch { return false; }
         }
 
         public static string ReadPushUrl()
@@ -367,9 +430,20 @@ namespace DoubaoLive
             try
             {
                 StringBuilder sb = new StringBuilder();
-                sb.AppendLine("SERVER : " + ServerUrl);
-                sb.AppendLine("IPALT  : rtmp://" + LocalIp() + ":1935/live");
-                sb.AppendLine("KEY    : " + StreamKey);
+                if (SrtMode)
+                {
+                    sb.AppendLine("MODE   : SRT (listener " + SrtPort + ", latency " + SrtLatencyMs + "ms)");
+                    sb.AppendLine("SERVER : " + SrtServerUrl);
+                    sb.AppendLine("IPALT  : " + SrtServerUrlIp());
+                    sb.AppendLine("KEY    : (SRT 不用填，留空)");
+                }
+                else
+                {
+                    sb.AppendLine("MODE   : RTMP");
+                    sb.AppendLine("SERVER : " + ServerUrl);
+                    sb.AppendLine("IPALT  : rtmp://" + LocalIp() + ":1935/live");
+                    sb.AppendLine("KEY    : " + StreamKey);
+                }
                 sb.AppendLine("UPDATED: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 File.WriteAllText(PushTargetFile, sb.ToString(), Encoding.ASCII);
             }
@@ -684,7 +758,11 @@ namespace DoubaoLive
 
         public string ModeText
         {
-            get { return string.IsNullOrEmpty(P.ReadPushUrl()) ? "本地录像" : "转发到平台"; }
+            get
+            {
+                string t = P.SrtMode ? "SRT" : "RTMP";
+                return string.IsNullOrEmpty(P.ReadPushUrl()) ? ("本地录像 · " + t) : ("录像 + 平台直推 · " + t);
+            }
         }
 
         void Emit(string text, bool stamp)
@@ -742,7 +820,15 @@ namespace DoubaoLive
                     error = "程序目录不完整：找不到 bin\\ffmpeg.exe。请把整个「双机直播」文件夹一起拷贝。";
                     return false;
                 }
-                if (P.PortListening(P.RelayPort))
+                if (P.SrtMode)
+                {
+                    if (!P.PortFree(P.SrtPort, true) || P.PortListening(P.SrtPort))
+                    {
+                        error = "9000 端口已被占用（多半是上次残留的 ffmpeg.exe），结束它或重启电脑后再试。";
+                        return false;
+                    }
+                }
+                else if (P.PortListening(P.RelayPort))
                 {
                     error = "1935 端口已被别的程序占用（多半是上次残留的 ffmpeg.exe）。"
                           + "请在任务管理器里结束 ffmpeg.exe 后再试，或重启电脑。";
@@ -774,17 +860,31 @@ namespace DoubaoLive
         {
             string url = P.ReadPushUrl();
             string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+
+            // 平台推流先起：它绑 12347 等流，中继起来后往这里丢包。
+            // 拆成独立进程的原因：平台推流是 TCP，上传带宽不够时会阻塞写 socket，
+            // 以前放在中继同一个进程里，会把共享的 muxer 一起卡住 —— 表现就是
+            // 「一加平台直推，录像和监看一起掉帧」。走本机 UDP 中转后，
+            // 平台侧再慢也只是它自己丢包，不会反压到中继。
+            if (url.Length > 0) StartPusher(url);
+
             StringBuilder a = new StringBuilder();
-            a.Append("-hide_banner -nostdin -loglevel info -listen 1 -i \"rtmp://0.0.0.0:1935/live/game\" ");
-            if (url.Length == 0)
-                a.Append("-c copy -f flv \"" + Path.Combine(P.RecDir, "relay_" + stamp + ".flv") + "\" ");
+            a.Append("-hide_banner -nostdin -loglevel info ");
+            if (P.SrtMode)
+                a.Append("-i \"srt://0.0.0.0:" + P.SrtPort
+                       + "?mode=listener&latency=" + P.SrtLatencyMs + "\" ");
             else
-                a.Append("-c copy -f flv -flvflags no_duration_filesize \"" + url + "\" ");
+                a.Append("-listen 1 -i \"rtmp://0.0.0.0:1935/live/game\" ");
+
+            // 录像始终保留：以前一旦填了平台地址就只推不录，平台侧断了什么都没有
+            a.Append("-c copy -f flv \"" + Path.Combine(P.RecDir, "relay_" + stamp + ".flv") + "\" ");
             // 本机回环只发 12345（VLC 监看）。虚拟摄像头启用时再加一路 12346 给 OBS 媒体源，
-            // 两路都在本机回环上，不往外发广播/多播——向外发才会反压 RTMP 接收、逼 A 端丢帧。
+            // 两路都在本机回环上，不往外发广播/多播——向外发才会反压接收、逼 A 端丢帧。
             a.Append("-c copy -f mpegts \"udp://127.0.0.1:12345?pkt_size=1316\"");
             if (P.VirtualCamEnabled)
                 a.Append(" -c copy -f mpegts \"udp://127.0.0.1:12346?pkt_size=1316\"");
+            if (url.Length > 0)
+                a.Append(" -c copy -f mpegts \"udp://127.0.0.1:" + P.PushFeedPort + "?pkt_size=1316\"");
 
             ProcessStartInfo si = new ProcessStartInfo(P.Ffmpeg, a.ToString());
             si.UseShellExecute = false;
@@ -813,7 +913,117 @@ namespace DoubaoLive
             InputConnected = false;
             LastError = "";
 
-            Emit("中继已启动（" + ModeText + "模式，PID " + p.Id + "），监听 1935，本机监看就绪", true);
+            Emit("中继已启动（" + ModeText + "模式，PID " + p.Id + "），"
+               + (P.SrtMode ? ("SRT 监听 " + P.SrtPort + "，延迟 " + P.SrtLatencyMs + " ms")
+                            : "监听 1935")
+               + "，本机监看就绪", true);
+        }
+
+        // ---- 平台直推：独立进程，读本机 12347，转成 FLV 推平台，断了自动重连 ----
+        Process _push;
+        bool _pushWant;
+        bool _pushWatch;   // 守护线程只允许有一个，否则每次启动中继都会多开一个
+
+        void StartPusher(string url)
+        {
+            lock (_lock)
+            {
+                _pushWant = true;
+                StartPushProc(url);
+                if (_pushWatch) return;
+                _pushWatch = true;
+            }
+            Thread t = new Thread(delegate ()
+            {
+                while (true)
+                {
+                    Thread.Sleep(2000);
+                    bool want, alive;
+                    lock (_lock)
+                    {
+                        want = _pushWant;
+                        alive = _push != null && !SafeHasExited(_push);
+                    }
+                    if (!want)
+                    {
+                        lock (_lock) { _pushWatch = false; }
+                        return;
+                    }
+                    if (!alive)
+                    {
+                        try { StartPushProc(P.ReadPushUrl()); } catch { }
+                    }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        static bool SafeHasExited(Process p)
+        {
+            try { return p.HasExited; }
+            catch { return true; }
+        }
+
+        void StartPushProc(string url)
+        {
+            lock (_lock)
+            {
+                if (_push != null) { try { if (!_push.HasExited) _push.Kill(); } catch { } _push = null; }
+
+                string args = "-hide_banner -nostdin -loglevel warning "
+                    + "-fflags +genpts+nobuffer "
+                    + "-i \"udp://127.0.0.1:" + P.PushFeedPort
+                    + "?fifo_size=1000000&overrun_nonfatal=1&buffer_size=65536\" "
+                    + "-c copy -f flv -flvflags no_duration_filesize \"" + url + "\"";
+
+                ProcessStartInfo si = new ProcessStartInfo(P.Ffmpeg, args);
+                si.UseShellExecute = false;
+                si.CreateNoWindow = true;
+                si.RedirectStandardInput = true;
+                si.RedirectStandardError = true;
+                si.RedirectStandardOutput = true;
+                si.WorkingDirectory = P.Root;
+                si.StandardErrorEncoding = Encoding.UTF8;
+
+                Process p = new Process();
+                p.StartInfo = si;
+                p.EnableRaisingEvents = true;
+                p.ErrorDataReceived += delegate (object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    Emit("[平台推流] " + e.Data, false);
+                };
+                p.Start();
+                p.BeginErrorReadLine();
+                p.BeginOutputReadLine();
+                _push = p;
+            }
+            Emit("平台推流进程已启动（读本机 " + P.PushFeedPort + "，推 " + MaskUrl(url) + "）", true);
+        }
+
+        static string MaskUrl(string url)
+        {
+            try
+            {
+                int q = url.IndexOf('?');
+                if (q > 0) url = url.Substring(0, q);
+                int slash = url.LastIndexOf('/');
+                if (slash > 8) return url.Substring(0, slash + 1) + "***";
+            }
+            catch { }
+            return url;
+        }
+
+        void StopPusher()
+        {
+            lock (_lock)
+            {
+                _pushWant = false;
+                Process p = _push;
+                _push = null;
+                if (p != null) { try { if (!p.HasExited) p.Kill(); } catch { } }
+            }
         }
 
         void OnData(object sender, DataReceivedEventArgs e)
@@ -865,6 +1075,7 @@ namespace DoubaoLive
 
         public void Stop()
         {
+            StopPusher();
             lock (_lock)
             {
                 _want = false;
@@ -877,9 +1088,9 @@ namespace DoubaoLive
                 Fps = 0; Kbps = 0; LastFrame = DateTime.MinValue; InputConnected = false;
             }
             // 等端口真正释放，避免刚停就点启动被"端口占用"挡住
-            for (int i = 0; i < 15; i++)
+            for (int i = 0; i < 20; i++)
             {
-                if (!P.PortListening(P.RelayPort)) break;
+                if (!P.PortListening(P.RelayPort) && (P.SrtMode ? P.PortFree(P.SrtPort, true) : true)) break;
                 Thread.Sleep(200);
             }
             Emit("已手动停止中继", true);

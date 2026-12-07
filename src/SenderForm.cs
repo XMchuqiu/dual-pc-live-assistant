@@ -144,7 +144,7 @@ namespace DoubaoLive
             _note.AutoSize = false;
             _note.SetBounds(S(18), S(412), S(664), S(64));
             _note.ForeColor = _th.Sub;
-            _note.Text = "以下项目按方案甲固定写死，不提供修改：\r\n"
+            _note.Text = "以下项目固定写死，不提供修改：\r\n"
                        + "关键帧间隔 2 秒（抖音/伴侣硬性要求）· 色彩 NV12 / 709 / 部分 · 音频 48 kHz 立体声\r\n"
                        + "输出模式设为「高级」，编码器参数直接写进 OBS 的 streamEncoder.json";
             Controls.Add(_note);
@@ -422,8 +422,15 @@ namespace DoubaoLive
         void UpdateUrl()
         {
             string h = _host.Text.Trim();
-            _url.Text = h.Length == 0 ? "（还没填接收端；形如 rtmp://主机名:1935/live）"
-                                      : "rtmp://" + h + ":" + P.RelayPort + "/live";
+            if (h.Length == 0)
+            {
+                _url.Text = P.SrtMode ? "（还没填接收端；形如 srt://主机名:9000?mode=caller）"
+                                      : "（还没填接收端；形如 rtmp://主机名:1935/live）";
+                return;
+            }
+            _url.Text = P.SrtMode
+                ? ("srt://" + h + ":" + P.SrtPort + "?mode=caller&latency=" + P.SrtLatencyMs)
+                : ("rtmp://" + h + ":" + P.RelayPort + "/live");
         }
 
         void RefreshStatus()
@@ -593,8 +600,10 @@ namespace DoubaoLive
             StringBuilder ok = new StringBuilder();
             ok.AppendLine("设置已写入 OBS 配置「" + Path.GetFileName(_profDir) + "」。");
             ok.AppendLine();
-            ok.AppendLine("服务器：" + "rtmp://" + host + ":" + P.RelayPort + "/live");
-            ok.AppendLine("密钥：" + key);
+            ok.AppendLine("服务器：" + (P.SrtMode
+                ? ("srt://" + host + ":" + P.SrtPort + "?mode=caller&latency=" + P.SrtLatencyMs)
+                : ("rtmp://" + host + ":" + P.RelayPort + "/live")));
+            ok.AppendLine("密钥：" + (P.SrtMode ? "（SRT 留空）" : key));
             ok.AppendLine("画面：" + w + " × " + h + " @ " + fps + "fps，" + bitrate + " kbps CBR");
             ok.AppendLine("编码器：" + encId + "　音频：48kHz 立体声 " + abit + " kbps");
             ok.AppendLine();
@@ -754,13 +763,18 @@ namespace DoubaoLive
                 ini.Save(Path.Combine(profDir, "basic.ini"));
 
                 // 2) service.json —— 推流目的地
+                // SRT 时 server 就是一整串 srt:// 地址，key 留空（OBS 会把它拼进 URL，非空会污染地址）
+                string srvUrl = P.SrtMode
+                    ? ("srt://" + host + ":" + P.SrtPort + "?mode=caller&latency=" + P.SrtLatencyMs)
+                    : ("rtmp://" + host + ":" + P.RelayPort + "/live");
+                string pushKey = P.SrtMode ? "" : key;
                 string sj = "{\r\n"
                           + "    \"type\": \"rtmp_custom\",\r\n"
                           + "    \"settings\": {\r\n"
-                          + "        \"server\": \"rtmp://" + host + ":" + P.RelayPort + "/live\",\r\n"
+                          + "        \"server\": \"" + srvUrl + "\",\r\n"
                           + "        \"use_auth\": false,\r\n"
                           + "        \"bwtest\": false,\r\n"
-                          + "        \"key\": \"" + key + "\"\r\n"
+                          + "        \"key\": \"" + pushKey + "\"\r\n"
                           + "    }\r\n"
                           + "}";
                 File.WriteAllText(Path.Combine(profDir, "service.json"), sj, new UTF8Encoding(false));
@@ -809,9 +823,11 @@ namespace DoubaoLive
                 Chk(bad, "编码器", ini.Get("AdvOut", "Encoder"), encId);
 
                 string sj = File.ReadAllText(Path.Combine(profDir, "service.json"), Encoding.UTF8);
-                Chk(bad, "服务器", Regex.Match(sj, "\"server\"\\s*:\\s*\"(.+?)\"").Groups[1].Value,
-                        "rtmp://" + host + ":" + P.RelayPort + "/live");
-                Chk(bad, "密钥", Regex.Match(sj, "\"key\"\\s*:\\s*\"(.+?)\"").Groups[1].Value, key);
+                string wantSrv = P.SrtMode
+                    ? ("srt://" + host + ":" + P.SrtPort + "?mode=caller&latency=" + P.SrtLatencyMs)
+                    : ("rtmp://" + host + ":" + P.RelayPort + "/live");
+                Chk(bad, "服务器", Regex.Match(sj, "\"server\"\\s*:\\s*\"(.+?)\"").Groups[1].Value, wantSrv);
+                Chk(bad, "密钥", Regex.Match(sj, "\"key\"\\s*:\\s*\"(.+?)\"").Groups[1].Value, P.SrtMode ? "" : key);
 
                 string se = File.ReadAllText(Path.Combine(profDir, "streamEncoder.json"), Encoding.UTF8);
                 Chk(bad, "码率", Regex.Match(se, "\"bitrate\"\\s*:\\s*(\\d+)").Groups[1].Value, bitrate.ToString());

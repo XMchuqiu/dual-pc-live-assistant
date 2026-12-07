@@ -35,6 +35,8 @@ namespace DoubaoLive
         Button[] _small = new Button[7];
         Button _btnSender;   // 顶栏入口：推流端设置（改本机 OBS 的推流参数）
         CheckBox _chkVcam;   // 第 2 步里的开关：是否启用虚拟摄像头画面
+        CheckBox _chkSrt;    // 第 1 步里的开关：A→B 传输走 SRT 还是 RTMP
+        bool _srtSyncing;    // 程序自己改传输开关时的重入保护
         bool _obsPending;    // 已点「启动 OBS」但 A 还没推流，等画面到了自动拉起
         bool _vcamSyncing;   // 程序自己改勾选状态时的重入保护
         Process _monitorProc;
@@ -317,6 +319,7 @@ namespace DoubaoLive
                 ds.Text = descs[i];
                 ds.Font = new Font("Microsoft YaHei UI", 8.5F);
                 ds.BackColor = Color.Transparent;
+                ds.UseMnemonic = false;   // 里面有 srt://...?mode=caller&latency=200，不清掉会把 & 当助记符吃掉
                 row.Controls.Add(ds);
                 _rowDesc[i] = ds;
 
@@ -330,6 +333,21 @@ namespace DoubaoLive
                 b.Click += delegate { OnRowButton(captured); };
                 row.Controls.Add(b);
                 _rowBtn[i] = b;
+
+                if (i == 0)
+                {
+                    CheckBox cb = new CheckBox();
+                    cb.Text = "SRT 传输";
+                    cb.Checked = P.SrtMode;
+                    cb.Font = new Font("Microsoft YaHei UI", 8.5F);
+                    cb.BackColor = Color.Transparent;
+                    cb.ForeColor = _th.Text;
+                    cb.Cursor = Cursors.Hand;
+                    cb.Tag = "srt";
+                    cb.CheckedChanged += delegate { OnTransportToggle(cb.Checked); };
+                    row.Controls.Add(cb);
+                    _chkSrt = cb;
+                }
 
                 if (i == 1)
                 {
@@ -376,6 +394,8 @@ namespace DoubaoLive
                     else if (tag == "sep") c.SetBounds(S(42), rowH - S(2), Math.Max(S(80), rowW - S(58)), 1);
                     else if (tag == "vcam") c.SetBounds(Math.Max(S(60), rowW - S(126)), S(58),
                         S(114), Math.Min(S(22), Math.Max(S(16), rowH - S(62))));
+                    else if (tag == "srt") c.SetBounds(Math.Max(S(60), rowW - S(126)), S(58),
+                        S(114), Math.Min(S(22), Math.Max(S(16), rowH - S(62))));
                 }
 
                 _rowTitle[i].SetBounds(S(42), S(4), Math.Max(S(80), rowW - S(310)), S(24));
@@ -401,7 +421,13 @@ namespace DoubaoLive
             _vPlatform = AddStatusRow(card, "平台推流");
 
             _small[0] = SmallButton(card, "复制推流地址");
-            _small[0].Click += delegate { Copy(P.ServerUrl, "服务器地址已复制；串流密钥是 " + P.StreamKey); };
+            _small[0].Click += delegate
+            {
+                if (P.SrtMode)
+                    Copy(P.SrtServerUrl, "SRT 地址已复制：A 端 OBS 选「自定义」，服务器填这一整串，密钥留空");
+                else
+                    Copy(P.ServerUrl, "服务器地址已复制；串流密钥是 " + P.StreamKey);
+            };
             _small[1] = SmallButton(card, "复制监看地址");
             _small[1].Click += delegate { Copy(P.LocalUrl, "本机监看地址已复制，用 VLC 打开就有画面有声音"); };
             _small[2] = SmallButton(card, "打开录像目录");
@@ -504,7 +530,13 @@ namespace DoubaoLive
                 else StartRelayWithInstall();
             }
             else if (i == 1) StartObs();
-            else if (i == 2) Copy(P.ServerUrl, "服务器地址已复制；串流密钥是 " + P.StreamKey);
+            else if (i == 2)
+            {
+                if (P.SrtMode)
+                    Copy(P.SrtServerUrl, "SRT 地址已复制：A 端 OBS 选「自定义」，服务器填这一整串，密钥留空");
+                else
+                    Copy(P.ServerUrl, "服务器地址已复制；串流密钥是 " + P.StreamKey);
+            }
             else if (i == 3) OpenMate();
             else if (i == 4)
             {
@@ -625,6 +657,47 @@ namespace DoubaoLive
         }
 
         // 勾/取消第 2 步的虚拟摄像头开关。开关本身只写配置，真正生效要重启中继和 OBS：
+        // 传输方式开关：RTMP(1935) / SRT(9000)。换传输等于换监听端口，运行中必须重启中继
+        void OnTransportToggle(bool srt)
+        {
+            if (_srtSyncing) return;
+            string want = srt ? "srt" : "rtmp";
+            if (P.Transport == want) { RefreshState(); return; }
+
+            if (_relay.Running)
+            {
+                DialogResult r = MessageBox.Show(this,
+                    "切换传输方式要重启中继："
+                    + (srt ? "改听 SRT 9000，RTMP 的 1935 关闭；A 端 OBS 的服务器要换成 SRT 地址，否则接不上。"
+                           : "改听 RTMP 1935，SRT 的 9000 关闭；A 端 OBS 要改回 RTMP 地址。")
+                    + "\r\n\r\n录像按分文件保存，重启不会覆盖已有录像。继续吗？",
+                    "切换传输方式", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (r != DialogResult.Yes)
+                {
+                    _srtSyncing = true;
+                    if (_chkSrt != null) _chkSrt.Checked = P.SrtMode;
+                    _srtSyncing = false;
+                    RefreshState();
+                    return;
+                }
+            }
+
+            P.Transport = want;
+            P.PublishTarget();
+
+            if (_relay.Running)
+            {
+                string err = "";
+                if (RestartRelay(out err))
+                    Hint(srt ? "已切到 SRT：中继改听 9000，A 端 OBS 用「自定义」填 SRT 地址"
+                             : "已切回 RTMP：中继改听 1935", "ok");
+                else Hint("中继重启失败：" + err, "bad");
+            }
+            else Hint(srt ? "已切到 SRT：下次启动中继会监听 9000"
+                          : "已切回 RTMP：下次启动中继会监听 1935", "ok");
+            RefreshState();
+        }
+
         // 中继的 12346 输出是启动参数决定的，OBS 的媒体源是启动时读场景文件决定的。
         // 所以切换开关要真的切链路：关掉就把中继重启成单路、把 OBS 收掉；打开就加回 12346。
         void OnVcamToggle(bool on)
@@ -890,11 +963,13 @@ namespace DoubaoLive
             _vPlatform.Text = string.IsNullOrEmpty(P.ReadPushUrl()) ? "未设置（抖音走直播伴侣）" : "已设置，转发到平台";
             _vPlatform.ForeColor = _th.Text;
 
+            string listen = P.SrtMode ? ("监听 SRT " + P.SrtPort + "（延迟 " + P.SrtLatencyMs + " ms）")
+                                      : "监听 1935（RTMP）";
             SetRow(0, relayRun ? (streaming ? "运行中" : "已启动") : "未开始",
                 relayRun ? _th.Ok : _th.Sub, relayRun ? "停止中继" : "启动中继",
-                P.VirtualCamEnabled
-                    ? "监听 1935，输出三路：本地录像 + VLC 监看 12345 + OBS 用 12346"
-                    : "监听 1935，输出两路：本地录像 + 本机 VLC 监看");
+                listen + (P.VirtualCamEnabled
+                    ? "，输出三路：本地录像 + VLC 监看 12345 + OBS 用 12346"
+                    : "，输出两路：本地录像 + 本机 VLC 监看"));
 
             bool vcamOn = P.VirtualCamEnabled;
             SetRow(1,
@@ -907,7 +982,9 @@ namespace DoubaoLive
                     : "虚拟摄像头已关闭：伴侣改用「窗口采集」抓 VLC 窗口");
 
             SetRow(2, "已生成", _th.Sub, "复制地址",
-                "服务器 " + P.ServerUrl + " ｜ 密钥 " + P.StreamKey + "（用主机名，重启换 IP 也不用改）");
+                P.SrtMode
+                    ? ("SRT 地址 " + P.SrtServerUrl + " ｜ 密钥留空（A 端 OBS 选「自定义」填这一整串）")
+                    : ("服务器 " + P.ServerUrl + " ｜ 密钥 " + P.StreamKey + "（用主机名，重启换 IP 也不用改）"));
 
             SetRow(3, streaming ? "可以开播" : "等待上游画面",
                 streaming ? _th.Warn : _th.Sub, "打开伴侣",
